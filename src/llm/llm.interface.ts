@@ -1,5 +1,4 @@
 
-import { StringValidation } from "zod/v3";
 import { TranscriptMessage, ToolCall } from "../workspace/transcript.js";
 
 
@@ -28,7 +27,7 @@ export interface ToolDefinition {
 export interface LLMRequest{
     messages: TranscriptMessage[];
     tools?: ToolDefinition[];
-    models?: string;
+    model?: string;
     temperature?: number;
 }
 export interface LLMProvider {
