@@ -40,7 +40,8 @@ export class SqliteIndexService {
       CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
         text,
         content='chunks',
-        content_rowid='id'
+        content_rowid='id',
+        tokenize='porter unicode61'
       );
 
       -- Keep chunks_fts synced automatically via SQLite triggers

@@ -11,12 +11,23 @@ import { MockLLMProvider } from "./llm/mock.provider.js";
 import { AgentLoop } from "./agent/agent-loop.js";
 import { GatewayServer } from "./daemon/gateway.js";
 import { CliChannel } from "./channels/cli.channel.js";
+import { MemoryFileService } from "./workspace/memory-file.js";
+import { SqliteIndexService } from "./workspace/sqlite-index.js";
 
 async function main(): Promise<void> {
   const command = process.argv[2];
   const paths = await bootstrapWorkspace();
   const authToken = (await fs.readFile(paths.tokenPath, "utf-8")).trim();
-
+  if (command === "index" && process.argv[3] === "rebuild") {
+  const queue = new LaneQueue();
+  const memoryFile = new MemoryFileService(paths, queue);
+  const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
+  const facts = await memoryFile.listFacts();
+  sqliteIndex.rebuildFromFacts(facts);
+  sqliteIndex.close();
+  console.log(`✅ Rebuilt index.sqlite with ${facts.length} facts from MEMORY.md.`);
+  return;
+}
   if (command === "daemon") {
     const queue = new LaneQueue();
     const transcript = new TranscriptService(paths.sessionsDir);
