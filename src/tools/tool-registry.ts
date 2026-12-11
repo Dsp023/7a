@@ -1,6 +1,6 @@
 import { Tool } from "./tool.interface.js";
 import { ToolDefinition } from "../llm/llm.interface.js";
-
+import { z } from "zod";
 export class ToolRegistry{
     private readonly tools = new Map<string,Tool>();
     register(tool: Tool): void {
@@ -23,7 +23,7 @@ export class ToolRegistry{
         return this.list(allowedNames).map((tool)=>({
             name: tool.name,
             description: tool.description,
-            parameters: tool.schema,
-        }))
+            parameters: z.toJSONSchema(tool.schema),
+        }));
     }
 }
