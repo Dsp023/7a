@@ -13,7 +13,38 @@ import { GatewayServer } from "./daemon/gateway.js";
 import { CliChannel } from "./channels/cli.channel.js";
 import { MemoryFileService } from "./workspace/memory-file.js";
 import { SqliteIndexService } from "./workspace/sqlite-index.js";
+import { AppError } from "./errors/app-error.js";
+import type { LLMProvider } from "./llm/llm.interface.js";
+import { GeminiAdapter } from "./llm/adapters/gemini.adapter.js";
+import { ContextBuilder } from "./agent/context-builder.js";
+import { createMemoryTools } from "./tools/memory/memory.tools.js";
+import { createWindowsTools } from "./tools/computer/windows.tool.js";
+import { createReadFileTool } from "./tools/filesystem/read-file.tool.js";
+function createProvider(): LLMProvider {
+  if (env.LLM_PROVIDER === "gemini") {
+    if (!env.LLM_API_KEY) {
+      throw new AppError(
+        "LLM_API_KEY is required in .env when LLM_PROVIDER=gemini",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    return new GeminiAdapter({ apiKey: env.LLM_API_KEY, model: env.LLM_MODEL });
+  }
 
+  return new MockLLMProvider([
+    {
+      type: "tool_calls",
+      calls: [{ id: "c1", name: "get_current_time", arguments: {} }],
+      usage: { inputTokens: 50, outputTokens: 15 },
+    },
+    {
+      type: "final",
+      content: "Hello! 7A Gateway (mock mode) checked the system clock for you.",
+      usage: { inputTokens: 80, outputTokens: 20 },
+    },
+  ]);
+}
 async function main(): Promise<void> {
   const command = process.argv[2];
   const paths = await bootstrapWorkspace();
@@ -30,34 +61,36 @@ async function main(): Promise<void> {
 }
   if (command === "daemon") {
     const queue = new LaneQueue();
-    const transcript = new TranscriptService(paths.sessionsDir);
-    const auditlog = new AuditLogService(paths.auditLogPath);
-    const registry = new ToolRegistry();
-    registry.register(get_current_time);
+const transcript = new TranscriptService(paths.sessionsDir);
+const auditlog = new AuditLogService(paths.auditLogPath);
+const memoryFile = new MemoryFileService(paths, queue);
+const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
+const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex);
 
-    // Scripted demo responses until Phase 5 wires up Gemini/Ollama!
-    const llm = new MockLLMProvider([
-      {
-        type: "tool_calls",
-        calls: [{ id: "c1", name: "get_current_time", arguments: {} }],
-        usage: { inputTokens: 50, outputTokens: 15 },
-      },
-      {
-        type: "final",
-        content: "Hello! 7A Gateway is alive and I checked the system clock for you.",
-        usage: { inputTokens: 80, outputTokens: 20 },
-      },
-    ]);
+const registry = new ToolRegistry();
+registry.register(get_current_time);
+for (const t of createMemoryTools(memoryFile, sqliteIndex)) registry.register(t);
+for (const t of createWindowsTools()) registry.register(t);
+registry.register(createReadFileTool(paths.workspaceDir));
 
-    const agent = new AgentLoop({ llm, registry, queue, transcript, auditlog });
+const llm = createProvider();
+const agent = new AgentLoop({
+  llm,
+  registry,
+  queue,
+  transcript,
+  auditlog,
+  contextBuilder,
+});
     const gateway = new GatewayServer({ port: env.GATEWAY_PORT, authToken }, { agent });
 
     const addr = await gateway.start();
-    console.log(`🚀 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);
+    console.log(` 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);
     console.log(`📁 Workspace: ${paths.workspaceDir}`);
 
     process.on("SIGINT", async () => {
       console.log("\nShutting down 7A Gateway...");
+      sqliteIndex.close();
       await gateway.stop();
       process.exit(0);
     });

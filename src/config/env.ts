@@ -13,5 +13,10 @@ export const envSchema  = z.object({
 })
 
 export type Env = z.infer<typeof envSchema>
-
+// Load .env if present (ignore if missing during tests or CI)
+try {
+  process.loadEnvFile();
+} catch {
+  // No .env file present; rely on process.env defaults
+}
 export const env = envSchema.parse(process.env);
