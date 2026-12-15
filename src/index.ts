@@ -20,6 +20,10 @@ import { ContextBuilder } from "./agent/context-builder.js";
 import { createMemoryTools } from "./tools/memory/memory.tools.js";
 import { createWindowsTools } from "./tools/computer/windows.tool.js";
 import { createReadFileTool } from "./tools/filesystem/read-file.tool.js";
+import { KillSwitch } from "./security/kill-switch.js";
+import { ConfirmationService } from "./security/confirmation.js";
+import { PermissionService } from "./security/permissions.js";
+import { BudgetService } from "./workspace/budget.js";
 function createProvider(): LLMProvider {
   if (env.LLM_PROVIDER === "gemini") {
     if (!env.LLM_API_KEY) {
@@ -66,6 +70,11 @@ const auditlog = new AuditLogService(paths.auditLogPath);
 const memoryFile = new MemoryFileService(paths, queue);
 const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
 const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex);
+const killSwitch = new KillSwitch();
+const confirmation = new ConfirmationService({ timeoutMs: 60_000 });
+const permissions = new PermissionService(confirmation, "standard");
+const budget = new BudgetService(paths.usageLogPath, env.MONTHLY_BUDGET_INR);
+await budget.loadCurrentMonthSpend();
 
 const registry = new ToolRegistry();
 registry.register(get_current_time);
@@ -81,8 +90,16 @@ const agent = new AgentLoop({
   transcript,
   auditlog,
   contextBuilder,
+  killSwitch,
+  permissions,
+  budget,
+  modelName: env.LLM_MODEL,
+  dryRun: env.DRY_RUN,
 });
-    const gateway = new GatewayServer({ port: env.GATEWAY_PORT, authToken }, { agent });
+    const gateway = new GatewayServer(
+      { port: env.GATEWAY_PORT, authToken },
+      { agent, killSwitch, confirmation }
+    );
 
     const addr = await gateway.start();
     console.log(`🚀 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);

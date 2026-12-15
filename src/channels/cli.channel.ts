@@ -16,6 +16,7 @@ export class CliChannel implements ChannelAdapter {
   private ws: WebSocket | null = null;
   private rl: readline.Interface | null = null;
   private readonly sessionId: string;
+  private pendingConfirmationId: string | null = null;
 
   constructor(private readonly options: CliChannelOptions) {
     this.sessionId = options.sessionId ?? "s_default";
@@ -51,6 +52,11 @@ export class CliChannel implements ChannelAdapter {
       const frame = JSON.parse(raw.toString("utf-8")) as ServerFrame;
       if (frame.type === "assistant_final") {
         console.log(`\n7A > ${frame.text}\n`);
+      } else if (frame.type === "confirmation_request") {
+        this.pendingConfirmationId = frame.confirmationId;
+        console.log(
+          `\n⚠️ [Confirmation Required — Tool: ${frame.tool}]\nArgs: ${JSON.stringify(frame.args)}\nExpires: ${frame.expiresAt}\nType 'yes' to approve or 'no' to cancel, then press Enter:\n`
+        );
       } else if (frame.type === "error") {
         console.error(`\n[7A Error: ${frame.code}] ${frame.message}\n`);
       }
@@ -60,6 +66,15 @@ export class CliChannel implements ChannelAdapter {
     while (true) {
       const line = (await this.rl.question("You > ")).trim();
       if (!line) continue;
+
+      if (this.pendingConfirmationId) {
+        const confirmationId = this.pendingConfirmationId;
+        this.pendingConfirmationId = null;
+        const approved = line.toLowerCase() === "yes" || line.toLowerCase() === "y";
+        this.ws.send(JSON.stringify({ type: "confirm", confirmationId, approved }));
+        continue;
+      }
+
       if (line === "/exit" || line === "/quit") break;
 
       if (line === "/stop") {

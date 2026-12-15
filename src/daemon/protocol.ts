@@ -53,6 +53,14 @@ export type ServerFrame =
     tool:string;
     status:"started"|"completed" | "failed";
 }
+| {
+    type: "confirmation_request";
+    confirmationId: string;
+    sessionId: string;
+    tool: string;
+    args: unknown;
+    expiresAt: string;
+}
 | {type:"error";code:string;message:string};
 
 export function parseClientFrame(raw: string): ClientFrame {

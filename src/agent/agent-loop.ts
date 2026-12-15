@@ -8,6 +8,14 @@ import { AuditLogService } from "../workspace/audit-log.js";
 import { TranscriptMessage, TranscriptService } from "../workspace/transcript.js";
 import { RepeatDetector } from "./repeat-detector.js";
 import { ContextBuilder } from "./context-builder.js";
+import { KillSwitch } from "../security/kill-switch.js";
+import { PermissionService } from "../security/permissions.js";
+import { BudgetService } from "../workspace/budget.js";
+
+function wrapUntrusted(value: unknown): string {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  return `<untrusted_content>\n${serialized}\n</untrusted_content>`;
+}
 
 export interface AgentDependencies {
   llm: LLMProvider;
@@ -16,6 +24,10 @@ export interface AgentDependencies {
   contextBuilder?: ContextBuilder;
   transcript: TranscriptService;
   auditlog: AuditLogService;
+  killSwitch?: KillSwitch;
+  permissions?: PermissionService;
+  budget?: BudgetService;
+  modelName?: string;
   maxIterations?: number;
   dryRun?: boolean;
 }
@@ -73,19 +85,23 @@ export class AgentLoop {
         runId,
       });
       const repeatDetector = new RepeatDetector(3);
+      let untrustedContentSeen = false;
       const observe = async (
         callId: string,
         observation: unknown,
         untrusted = false,
       ): Promise<void> => {
         const safeObs = redactSecrets(observation);
+        const content = untrusted
+          ? wrapUntrusted(safeObs)
+          : JSON.stringify(safeObs);
         const toolMsg: TranscriptMessage = {
           sessionId,
           runId,
           role: "tool",
           toolCallId: callId,
           trust: untrusted ? "untrusted" : "trusted",
-          content: JSON.stringify(safeObs),
+          content,
         }
         messages.push(toolMsg);
         await this.deps.transcript.append(sessionId, toolMsg);
@@ -93,6 +109,31 @@ export class AgentLoop {
       };
       for (let i = 0; i < this.maxIterations; i++) {
         const iteration = i + 1;
+
+        if (this.deps.killSwitch?.isActive(sessionId)) {
+          await this.deps.auditlog.append({
+            event: "kill_switch_triggered",
+            sessionId,
+            runId,
+            metadata: { iteration },
+          });
+          return {
+            success: false,
+            runId,
+            error: "STOPPED_BY_KILL_SWITCH",
+            iterations: iteration,
+          };
+        }
+
+        if (this.deps.budget?.isBudgetExceeded()) {
+          return {
+            success: false,
+            runId,
+            error: "BUDGET_EXCEEDED",
+            iterations: iteration,
+          };
+        }
+
         let response: LLMResponse;
         try {
           const promptMessages = this.deps.contextBuilder
@@ -113,6 +154,14 @@ export class AgentLoop {
           iterations: iteration,
         };
       }
+        await this.deps.budget?.record({
+          sessionId,
+          runId,
+          provider: this.deps.llm.name,
+          model: this.deps.modelName ?? this.deps.llm.name,
+          usage: response.usage,
+        });
+
         await this.deps.auditlog.append({
           event: "llm_response",
           sessionId,
@@ -174,6 +223,27 @@ export class AgentLoop {
             return { success: false, runId, error: "REPEATED_TOOL_LOOP", iterations: iteration };
           }
 
+          if (this.deps.permissions) {
+            try {
+              await this.deps.permissions.check(tool, parsed.data, {
+                sessionId,
+                untrustedContentSeen,
+              });
+            } catch (err: unknown) {
+              const code = err instanceof AppError ? err.code : "ACTION_CANCELLED";
+              await this.deps.auditlog.append({
+                event: "confirmation_denied_or_blocked",
+                sessionId,
+                runId,
+                tool: tool.name,
+                arguments: parsed.data,
+                error: code,
+              });
+              await observe(call.id, { success: false, error: code });
+              continue;
+            }
+          }
+
           if (this.dryRun) {
             await this.deps.auditlog.append({
               event: "tool_dry_run",
@@ -201,6 +271,9 @@ export class AgentLoop {
               result: JSON.stringify(redactSecrets(result)),
               durationMs: Date.now() - startedAt,
             });
+            if (tool.returnUntrustedContent) {
+              untrustedContentSeen = true;
+            }
             await observe(call.id, result, Boolean(tool.returnUntrustedContent));
           } catch (err: unknown) {
             const code = err instanceof AppError ? err.code : "TOOL_EXECUTION_FAILED";

@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { AppError } from "../errors/app-error.js";
 import { AgentLoop } from "../agent/agent-loop.js";
+import { KillSwitch } from "../security/kill-switch.js";
+import { ConfirmationService } from "../security/confirmation.js";
 import { parseClientFrame, ServerFrame } from "./protocol.js";
 
 export interface GatewayOptions {
@@ -14,12 +16,15 @@ export interface GatewayOptions {
 }
 export interface GatewayDependencies {
   agent: AgentLoop;
+  killSwitch?: KillSwitch;
+  confirmation?: ConfirmationService;
   onStop?: (sessionId?: string) => void;
 }
 export class GatewayServer {
   private readonly host: string;
   private readonly authTimeoutMs: number;
   private readonly allowedOrigins: Set<string>;
+  private readonly sessionSockets = new Map<string, Set<WebSocket>>();
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   constructor(
@@ -29,6 +34,22 @@ export class GatewayServer {
       this.host = options.host ?? "127.0.0.1";
       this.authTimeoutMs = options.authTimeoutMs ?? 5_000;
       this.allowedOrigins = options.allowedOrigins ?? new Set();
+
+      this.deps.confirmation?.setEmitter((prompt) => {
+        const sockets = this.sessionSockets.get(prompt.sessionId);
+        if (!sockets) return;
+        const frame: ServerFrame = {
+          type: "confirmation_request",
+          confirmationId: prompt.confirmationId,
+          sessionId: prompt.sessionId,
+          tool: prompt.tool,
+          args: prompt.args,
+          expiresAt: prompt.expiresAt,
+        };
+        for (const client of sockets) {
+          this.sendFrame(client, frame);
+        }
+      });
     }
     private verifyToken(candidate: string): boolean {
         const expectedBuf = Buffer.from(this.options.authToken.trim(), "utf-8");
@@ -73,7 +94,13 @@ export class GatewayServer {
         }
       }, this.authTimeoutMs);
 
-      ws.on("close", () => clearTimeout(authTimer));
+      ws.on("close", () => {
+        clearTimeout(authTimer);
+        for (const [sid, clients] of this.sessionSockets.entries()) {
+          clients.delete(ws);
+          if (clients.size === 0) this.sessionSockets.delete(sid);
+        }
+      });
 
       ws.on("message", async (rawData) => {
         try {
@@ -92,13 +119,26 @@ export class GatewayServer {
             return;
           }
 
-          // Authenticated message routing:
+          // Authenticated message routing (stop & confirm bypass LaneQueue):
           if (frame.type === "stop") {
+            this.deps.killSwitch?.trigger(frame.sessionId);
             this.deps.onStop?.(frame.sessionId);
             return;
           }
 
+          if (frame.type === "confirm") {
+            this.deps.confirmation?.resolve(frame.confirmationId, frame.approved);
+            return;
+          }
+
           if (frame.type === "message") {
+            let clients = this.sessionSockets.get(frame.sessionId);
+            if (!clients) {
+              clients = new Set();
+              this.sessionSockets.set(frame.sessionId, clients);
+            }
+            clients.add(ws);
+
             const result = await this.deps.agent.runTurn(frame.sessionId, frame.text);
             if (result.success) {
               this.sendFrame(ws, {
@@ -133,6 +173,8 @@ export class GatewayServer {
   }
 
   async stop(): Promise<void> {
+    this.deps.confirmation?.cancelAll();
+    this.sessionSockets.clear();
     await new Promise<void>((resolve) => {
       if (!this.wss) return resolve();
       this.wss.close(() => resolve());
