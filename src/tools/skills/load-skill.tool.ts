@@ -12,7 +12,7 @@ export function createLoadSkillTool(skillLoader: SkillLoader): Tool {
     description:
       "Load full step-by-step instructions and allowedTools for an approved workspace skill.",
     schema: loadSkillSchema,
-    permission: "MEDIUM",
+    permission: "LOW",
     timeoutMs: 3_000,
     idempotent: true,
 

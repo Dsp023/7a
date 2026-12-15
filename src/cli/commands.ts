@@ -23,6 +23,7 @@ import { StatsService } from "../workspace/stats.js";
 import { SkillLockService } from "../skills/skill-lock.js";
 import { parseSkillMarkdown } from "../skills/skill-loader.js";
 import { CronService } from "../daemon/cron.js";
+import { renderBox, tui } from "./tui.js";
 
 const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   gemini: "gemini-2.5-flash",
@@ -80,7 +81,10 @@ export async function migrateLegacyEnvIfNeeded(
   cfg.agent.model.primary = `${prov}/${legacyEnv.LLM_MODEL || DEFAULT_MODEL_BY_PROVIDER[prov]}`;
   cfg.providers[prov].enabled = true;
   cfg.gateway.port = legacyEnv.GATEWAY_PORT;
-  cfg.budget.monthlyBudgetInr = legacyEnv.MONTHLY_BUDGET_INR;
+  cfg.budget.monthlyBudgetInr =
+    legacyEnv.MONTHLY_BUDGET_INR !== null && legacyEnv.MONTHLY_BUDGET_INR > 0
+      ? legacyEnv.MONTHLY_BUDGET_INR
+      : null;
   cfg.security.dryRun = legacyEnv.DRY_RUN;
 
   if (legacyEnv.LLM_API_KEY && prov !== "mock" && prov !== "ollama") {
@@ -237,6 +241,17 @@ export async function runConfigureCommand(
       if (mode === "standard" || mode === "trusted") cfg.security.permissionMode = mode;
       const dry = (await rl.question(`Dry run (true/false) [${cfg.security.dryRun}]: `)).trim();
       if (dry === "true" || dry === "false") cfg.security.dryRun = dry === "true";
+      const extraPaths = (
+        await rl.question(
+          `Allowed local paths (comma-separated, Enter to keep current): `
+        )
+      ).trim();
+      if (extraPaths) {
+        cfg.security.allowedPaths = extraPaths
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
     } else {
       throw new AppError(
         `Unknown section '${section}'. Choose: model, gateway, budget, security.`,
@@ -335,7 +350,7 @@ export async function runDoctorCommand(
   ctx: CliRuntimeContext,
   fetchFn: typeof fetch = fetch
 ): Promise<{ healthy: boolean; report: string }> {
-  const checks: string[] = ["7A System Doctor", "---------------------------------"];
+  const checks: string[] = [];
   let healthy = true;
 
   // 1. Config check
@@ -346,7 +361,10 @@ export async function runDoctorCommand(
   } catch (err: unknown) {
     healthy = false;
     checks.push(`❌ Config error: ${err instanceof Error ? err.message : String(err)}`);
-    return { healthy, report: checks.join("\n") };
+    return {
+      healthy,
+      report: renderBox("7A System Doctor", checks, "Status: Issues detected", "red"),
+    };
   }
 
   // 2. Gateway token check
@@ -405,7 +423,15 @@ export async function runDoctorCommand(
     checks.push(`❌ Memory/SQLite error: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  return { healthy, report: checks.join("\n") };
+  return {
+    healthy,
+    report: renderBox(
+      "7A System Doctor",
+      checks,
+      healthy ? "All checks passed cleanly" : "Action needed: see items marked ❌ / ⚠️",
+      healthy ? "green" : "red"
+    ),
+  };
 }
 
 export async function runStatusCommand(
@@ -453,17 +479,37 @@ export async function runStatusCommand(
     return JSON.stringify(summary, null, 2);
   }
 
-  return [
+  return renderBox(
     "7A System Status",
-    "---------------------------------",
-    `Gateway:     ${gatewayOnline ? "🟢 online" : "⚪ offline"} (${summary.gateway.url})`,
-    `Primary LLM: ${cfg.agent.model.primary}`,
-    `Fallbacks:   ${cfg.agent.model.fallbacks.join(", ") || "(none)"}`,
-    `Workspace:   ${ctx.paths.workspaceDir}`,
-    `Memories:    ${facts.length} facts in MEMORY.md`,
-    `Sessions:    ${sessionCount} transcript files`,
-    `Today:       ${stats.agentTurns} turns, ${stats.totalTokens} tokens (₹${stats.estimatedCostInr.toFixed(2)})`,
-  ].join("\n");
+    [
+      {
+        label: "Gateway",
+        value: `${gatewayOnline ? tui.badge("ONLINE", "green") : tui.badge("OFFLINE", "amber")}  ${tui.cyan(summary.gateway.url)}`,
+      },
+      { label: "Primary LLM", value: tui.violet(tui.bold(cfg.agent.model.primary)) },
+      { label: "Fallbacks", value: tui.blue(cfg.agent.model.fallbacks.join(", ") || "(none)") },
+      { label: "Workspace", value: tui.dim(ctx.paths.workspaceDir) },
+      { label: "Memories", value: `${tui.green(String(facts.length))} facts in MEMORY.md` },
+      { label: "Sessions", value: `${tui.blue(String(sessionCount))} transcript files` },
+      {
+        label: "Budget Cap",
+        value:
+          cfg.budget.monthlyBudgetInr !== null
+            ? tui.peach(`₹${cfg.budget.monthlyBudgetInr.toFixed(2)}/mo`)
+            : tui.green("unlimited"),
+      },
+      {
+        label: "Security",
+        value: `${tui.amber(cfg.security.permissionMode)}${cfg.security.dryRun ? tui.red(" (dry-run)") : ""} · ${tui.blue(String(cfg.security.allowedPaths.length))} dirs`,
+      },
+      {
+        label: "Today",
+        value: `${tui.cyan(String(stats.agentTurns))} turns, ${tui.violet(String(stats.totalTokens))} tokens (${tui.peach(`₹${stats.estimatedCostInr.toFixed(2)}`)})`,
+      },
+    ],
+    "Run `7a chat` to connect or `7a gateway start` if offline",
+    gatewayOnline ? "cyan" : "amber"
+  );
 }
 
 export async function runSessionsCommand(

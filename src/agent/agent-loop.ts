@@ -18,6 +18,22 @@ function wrapUntrusted(value: unknown): string {
   return `<untrusted_content>\n${serialized}\n</untrusted_content>`;
 }
 
+export type AgentEvent =
+  | { type: "turn_started"; sessionId: string; runId: string }
+  | {
+      type: "llm_usage";
+      sessionId: string;
+      runId: string;
+      iteration: number;
+      inputTokens: number;
+      outputTokens: number;
+    }
+  | { type: "tool_started"; sessionId: string; runId: string; tool: string }
+  | { type: "tool_completed"; sessionId: string; runId: string; tool: string; durationMs: number }
+  | { type: "tool_failed"; sessionId: string; runId: string; tool: string; error: string; durationMs: number }
+  | { type: "turn_completed"; sessionId: string; runId: string; iterations: number }
+  | { type: "turn_failed"; sessionId: string; runId: string; error: string };
+
 export interface AgentDependencies {
   llm: LLMProvider;
   registry: ToolRegistry;
@@ -61,9 +77,27 @@ export async function executeWithTimeout<T>(
 export class AgentLoop {
   private readonly maxIterations: number;
   private readonly dryRun: boolean;
+  private readonly listeners = new Set<(event: AgentEvent) => void>();
   constructor(private readonly deps: AgentDependencies) {
-    this.maxIterations = deps.maxIterations ?? 10;
+    this.maxIterations = deps.maxIterations ?? 25;
     this.dryRun = deps.dryRun ?? false;
+  }
+
+  addEventListener(listener: (event: AgentEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: AgentEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow telemetry listeners to break agent execution
+      }
+    }
   }
   async runTurn(
     sessionId: string,
@@ -88,6 +122,7 @@ export class AgentLoop {
         sessionId,
         runId,
       });
+      this.emit({ type: "turn_started", sessionId, runId });
       const repeatDetector = new RepeatDetector(3);
       let untrustedContentSeen = false;
       let activeAllowedTools = allowedTools ? new Set(allowedTools) : undefined;
@@ -122,6 +157,7 @@ export class AgentLoop {
             runId,
             metadata: { iteration },
           });
+          this.emit({ type: "turn_failed", sessionId, runId, error: "STOPPED_BY_KILL_SWITCH" });
           return {
             success: false,
             runId,
@@ -131,6 +167,7 @@ export class AgentLoop {
         }
 
         if (this.deps.budget?.isBudgetExceeded()) {
+          this.emit({ type: "turn_failed", sessionId, runId, error: "BUDGET_EXCEEDED" });
           return {
             success: false,
             runId,
@@ -156,6 +193,7 @@ export class AgentLoop {
                 }
         catch (err: unknown) {
         console.error("[AgentLoop] LLM call failed:", redactSecrets(err));
+        this.emit({ type: "turn_failed", sessionId, runId, error: "LLM_UNAVAILABLE" });
         return {
           success: false,
           runId,
@@ -177,6 +215,14 @@ export class AgentLoop {
           runId,
           metadata: { iteration, usage: response.usage },
         });
+        this.emit({
+          type: "llm_usage",
+          sessionId,
+          runId,
+          iteration,
+          inputTokens: response.usage.inputTokens,
+          outputTokens: response.usage.outputTokens,
+        });
 
         if (response.type === "final") {
           const assistantMsg: TranscriptMessage = {
@@ -195,6 +241,7 @@ export class AgentLoop {
             runId,
             metadata: { iterations: iteration },
           });
+          this.emit({ type: "turn_completed", sessionId, runId, iterations: iteration });
 
           return {
             success: true,
@@ -230,6 +277,7 @@ export class AgentLoop {
 
           if (repeatDetector.record(call.name, parsed.data)) {
             await observe(call.id, { success: false, error: "REPEATED_TOOL_LOOP" });
+            this.emit({ type: "turn_failed", sessionId, runId, error: "REPEATED_TOOL_LOOP" });
             return { success: false, runId, error: "REPEATED_TOOL_LOOP", iterations: iteration };
           }
 
@@ -267,6 +315,7 @@ export class AgentLoop {
           }
 
           const startedAt = Date.now();
+          this.emit({ type: "tool_started", sessionId, runId, tool: tool.name });
           try {
             const result = await executeWithTimeout(
               () =>
@@ -278,6 +327,7 @@ export class AgentLoop {
                 }),
               tool.timeoutMs
             );
+            const durationMs = Date.now() - startedAt;
             await this.deps.auditlog.append({
               event: "tool_completed",
               sessionId,
@@ -285,7 +335,14 @@ export class AgentLoop {
               tool: tool.name,
               arguments: parsed.data,
               result: JSON.stringify(redactSecrets(result)),
-              durationMs: Date.now() - startedAt,
+              durationMs,
+            });
+            this.emit({
+              type: "tool_completed",
+              sessionId,
+              runId,
+              tool: tool.name,
+              durationMs,
             });
             const resultTainted = Boolean(
               tool.returnUntrustedContent ||
@@ -320,6 +377,7 @@ export class AgentLoop {
             await observe(call.id, result, resultTainted);
           } catch (err: unknown) {
             const code = err instanceof AppError ? err.code : "TOOL_EXECUTION_FAILED";
+            const durationMs = Date.now() - startedAt;
             await this.deps.auditlog.append({
               event: "tool_failed",
               sessionId,
@@ -327,7 +385,15 @@ export class AgentLoop {
               tool: tool.name,
               arguments: parsed.data,
               error: code,
-              durationMs: Date.now() - startedAt,
+              durationMs,
+            });
+            this.emit({
+              type: "tool_failed",
+              sessionId,
+              runId,
+              tool: tool.name,
+              error: code,
+              durationMs,
             });
             await observe(call.id, { success: false, error: code });
           }
@@ -337,6 +403,7 @@ export class AgentLoop {
 
 
 
+      this.emit({ type: "turn_failed", sessionId, runId, error: "MAX_ITERATIONS_REACHED" });
       return {
         success: false,
         runId,

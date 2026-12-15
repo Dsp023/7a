@@ -80,14 +80,14 @@ const auditlog = new AuditLogService(path.join(tempDir, "audit.jsonl"));
     });
 
     gateway = new GatewayServer(
-  {
-    host: "127.0.0.1",
-    port: 0,
-    authToken: VALID_TOKEN,
-    allowedOrigins: new Set(["http://localhost:3000"]),
-  },
-  { agent: agentLoop }
-);
+      {
+        host: "127.0.0.1",
+        port: 0,
+        authToken: VALID_TOKEN,
+        allowedOrigins: new Set(["http://localhost:3000"]),
+      },
+      { agent: agentLoop, registry, transcript }
+    );
 
     const address = await gateway.start();
     baseUrl = `http://127.0.0.1:${address.port}`;
@@ -192,21 +192,60 @@ const auditlog = new AuditLogService(path.join(tempDir, "audit.jsonl"));
       })
     );
 
-    // Collect frames until assistant_final arrives (skipping optional queued/tool_event frames)
+    // Collect frames until assistant_final arrives and assert live tool_event streaming
+    const seenToolStatuses: string[] = [];
     let finalFrame: Record<string, unknown> | null = null;
     while (!finalFrame) {
       const frame = await nextJsonFrame(ws, 3000);
       if (frame.type === "error") {
         throw new Error(`Unexpected gateway error frame: ${JSON.stringify(frame)}`);
       }
+      if (frame.type === "tool_event") {
+        seenToolStatuses.push(`${String(frame.tool)}:${String(frame.status)}`);
+      }
       if (frame.type === "assistant_final") {
         finalFrame = frame;
       }
     }
 
+    expect(seenToolStatuses).toEqual([
+      "get_current_time:started",
+      "get_current_time:completed",
+    ]);
     expect(finalFrame).toMatchObject({
       type: "assistant_final",
       text: "The current local time has been retrieved.",
     });
+
+    // Step 3: Query registered tools and session history via WebSocket frames
+    const toolsReplyPromise = nextJsonFrame(ws);
+    ws.send(JSON.stringify({ type: "tools_list" }));
+    const toolsReply = await toolsReplyPromise;
+    expect(toolsReply).toMatchObject({
+      type: "tools_result",
+      tools: [expect.objectContaining({ name: "get_current_time", permission: "LOW" })],
+    });
+
+    const historyReplyPromise = nextJsonFrame(ws);
+    ws.send(JSON.stringify({ type: "history", sessionId: "s_gw", limit: 10 }));
+    const historyReply = await historyReplyPromise;
+    expect(historyReply).toMatchObject({
+      type: "history_result",
+      sessionId: "s_gw",
+    });
+  });
+
+  it("5. stop() forcefully closes connected WebSocket clients without hanging", async () => {
+    const ws = new WebSocket(wsUrl);
+    openSockets.push(ws);
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+
+    const start = Date.now();
+    await gateway.stop();
+    expect(Date.now() - start).toBeLessThan(1000);
   });
 });

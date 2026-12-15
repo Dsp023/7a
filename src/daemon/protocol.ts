@@ -61,6 +61,15 @@ export type ServerFrame =
     args: unknown;
     expiresAt: string;
 }
+| {
+    type: "tools_result";
+    tools: Array<{ name: string; permission: string; description: string }>;
+}
+| {
+    type: "history_result";
+    sessionId: string;
+    messages: Array<{ role: string; content: string; ts?: string | undefined }>;
+}
 | {type:"error";code:string;message:string};
 
 export function parseClientFrame(raw: string): ClientFrame {

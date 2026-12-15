@@ -48,13 +48,22 @@ describe('GeminiAdapter', () => {
     expect(declParams.additionalProperties).toBeUndefined();
   });
 
-  it('2. parses functionCall into tool_calls and maps role:tool back to functionResponse', async () => {
+  it('2. parses functionCall + thoughtSignature into tool_calls and replays both with functionResponse', async () => {
     const mockFetch = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(
         jsonResponse({
           candidates: [
-            { content: { parts: [{ functionCall: { name: 'get_current_time', args: {} } }] } },
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: { name: 'get_current_time', args: {} },
+                    thoughtSignature: 'sig_abc_123',
+                  },
+                ],
+              },
+            },
           ],
           usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 8 },
         })
@@ -78,8 +87,9 @@ describe('GeminiAdapter', () => {
 
     const call = res1.calls[0]!;
     expect(call.name).toBe('get_current_time');
+    expect(call.thoughtSignature).toBe('sig_abc_123');
 
-    // Turn 2: Send tool observation back -> verify functionResponse uses tool name
+    // Turn 2: Send tool observation back -> verify thoughtSignature and functionResponse are sent
     await adapter.generateResponse({
       messages: [
         { sessionId: 's1', role: 'user', content: 'What time is it?' },
@@ -89,6 +99,7 @@ describe('GeminiAdapter', () => {
     });
 
     const sentTurn2 = JSON.parse(mockFetch.mock.calls[1]![1]?.body as string);
+    expect(sentTurn2.contents[1].parts[0].thoughtSignature).toBe('sig_abc_123');
     expect(sentTurn2.contents[2].parts[0].functionResponse).toEqual({
       name: 'get_current_time',
       response: { time: '10:00' },
@@ -132,5 +143,30 @@ describe('GeminiAdapter', () => {
     await expect(adapter.generateResponse(payload)).rejects.toSatisfy(
       (err: unknown) => err instanceof AppError && err.statusCode === 502
     );
+  });
+
+  it('5. automatically retries transient HTTP 503 / 429 spikes and recovers cleanly', async () => {
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ error: { code: 503, status: 'UNAVAILABLE' } }, 503))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          candidates: [{ content: { parts: [{ text: 'Recovered after spike!' }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+        })
+      );
+
+    const adapter = new GeminiAdapter({
+      apiKey: 'AIzaFakeKey123',
+      fetchFn: mockFetch,
+      retryBaseDelayMs: 5,
+    });
+
+    const res = await adapter.generateResponse({
+      messages: [{ sessionId: 's1', role: 'user', content: 'Hi' }],
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(res).toMatchObject({ type: 'final', content: 'Recovered after spike!' });
   });
 });

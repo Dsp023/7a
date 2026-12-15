@@ -18,6 +18,13 @@ it("should coerce environment values into correct types", () => {
     expect(typeof input.DRY_RUN).toBe("boolean");
     expect(input.GATEWAY_PORT).toBe(9000);
     expect(input.DRY_RUN).toBe(true);
+
+    const falsyInput = envSchema.parse({
+        DRY_RUN: "false",
+        MONTHLY_BUDGET_INR: "",
+    });
+    expect(falsyInput.DRY_RUN).toBe(false);
+    expect(falsyInput.MONTHLY_BUDGET_INR).toBeNull();
 });
 it("should reject invalid NODE_ENV values", () => {
  expect(() =>{ envSchema.parse({ NODE_ENV: "Invalid"});

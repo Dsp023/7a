@@ -13,8 +13,12 @@ export interface GeminiAdapterOptions {
   apiKey: string;
   model?: string;
   timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   fetchFn?: typeof fetch;
 }
+
+const TRANSIENT_STATUS_CODES = new Set([429, 503, 504]);
 
 const UNSUPPORTED_GEMINI_SCHEMA_KEYS = new Set([
   "$schema",
@@ -89,12 +93,16 @@ export class GeminiAdapter implements LLMProvider {
         if (msg.toolCalls) {
           for (const call of msg.toolCalls) {
             callIdToName.set(call.id, call.name);
-            parts.push({
+            const part: Record<string, unknown> = {
               functionCall: {
                 name: call.name,
                 args: (call.arguments as Record<string, unknown>) ?? {},
               },
-            });
+            };
+            if (call.thoughtSignature) {
+              part.thoughtSignature = call.thoughtSignature;
+            }
+            parts.push(part);
           }
         }
         if (parts.length > 0) contents.push({ role: "model", parts });
@@ -153,25 +161,45 @@ export class GeminiAdapter implements LLMProvider {
       model
     )}:generateContent`;
 
-    const res = await this.fetchFn(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": this.options.apiKey,
-      },
-      body: JSON.stringify(this.buildPayload(request)),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const payloadJson = JSON.stringify(this.buildPayload(request));
+    const maxRetries = this.options.maxRetries ?? 2;
+    const baseDelayMs = this.options.retryBaseDelayMs ?? 600;
 
-   if (!res.ok) {
-  const errBody = await res.text().catch(() => "");
-  console.error(`[GeminiAdapter] HTTP ${res.status}:`, errBody.slice(0, 500));
-  throw new AppError(
-    `Gemini API request failed with status ${res.status}`,
-    res.status >= 500 ? 502 : 400,
-    "INTERNAL_ERROR"
-  );
-}
+    let res: Response | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      res = await this.fetchFn(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": this.options.apiKey,
+        },
+        body: payloadJson,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+
+      if (res.ok) break;
+
+      if (TRANSIENT_STATUS_CODES.has(res.status) && attempt < maxRetries) {
+        const delayMs = baseDelayMs * (attempt + 1);
+        console.warn(
+          `[GeminiAdapter] Transient HTTP ${res.status}; retrying in ${delayMs}ms (${attempt + 1}/${maxRetries})...`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+
+      const errBody = await res.text().catch(() => "");
+      console.error(`[GeminiAdapter] HTTP ${res.status}:`, errBody.slice(0, 500));
+      throw new AppError(
+        `Gemini API request failed with status ${res.status}`,
+        res.status >= 500 ? 502 : 400,
+        "INTERNAL_ERROR"
+      );
+    }
+
+    if (!res) {
+      throw new AppError("Gemini API request failed without response.", 502, "INTERNAL_ERROR");
+    }
 
     const data = (await res.json()) as {
       candidates?: Array<{
@@ -179,6 +207,8 @@ export class GeminiAdapter implements LLMProvider {
           parts?: Array<{
             text?: string;
             functionCall?: { name: string; args?: unknown };
+            thoughtSignature?: string;
+            thought_signature?: string;
           }>;
         };
       }>;
@@ -199,10 +229,12 @@ export class GeminiAdapter implements LLMProvider {
 
     for (const part of parts) {
       if (part.functionCall) {
+        const sig = part.thoughtSignature ?? part.thought_signature;
         calls.push({
           id: `call_${crypto.randomUUID().slice(0, 8)}`,
           name: part.functionCall.name,
           arguments: part.functionCall.args ?? {},
+          ...(sig ? { thoughtSignature: sig } : {}),
         });
       } else if (part.text) {
         textChunks.push(part.text);

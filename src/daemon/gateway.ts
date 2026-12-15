@@ -2,9 +2,11 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { AppError } from "../errors/app-error.js";
-import { AgentLoop } from "../agent/agent-loop.js";
+import { AgentEvent, AgentLoop } from "../agent/agent-loop.js";
 import { KillSwitch } from "../security/kill-switch.js";
 import { ConfirmationService } from "../security/confirmation.js";
+import { ToolRegistry } from "../tools/tool-registry.js";
+import { TranscriptService } from "../workspace/transcript.js";
 import { parseClientFrame, ServerFrame } from "./protocol.js";
 
 export interface GatewayOptions {
@@ -14,11 +16,24 @@ export interface GatewayOptions {
   allowedOrigins?: Set<string>;
   authTimeoutMs?: number; 
 }
+export type GatewayLogEvent =
+  | { type: "client_connected" }
+  | { type: "client_authenticated" }
+  | { type: "client_rejected"; reason: string }
+  | { type: "client_disconnected" }
+  | { type: "confirmation_requested"; sessionId: string; tool: string }
+  | { type: "confirmation_resolved"; confirmationId: string; approved: boolean }
+  | { type: "stop_requested"; sessionId?: string | undefined }
+  | { type: "agent_event"; event: AgentEvent };
+
 export interface GatewayDependencies {
   agent: AgentLoop;
   killSwitch?: KillSwitch;
   confirmation?: ConfirmationService;
+  registry?: ToolRegistry;
+  transcript?: TranscriptService;
   onStop?: (sessionId?: string) => void;
+  onLog?: (entry: GatewayLogEvent) => void;
 }
 export class GatewayServer {
   private readonly host: string;
@@ -27,6 +42,7 @@ export class GatewayServer {
   private readonly sessionSockets = new Map<string, Set<WebSocket>>();
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
+  private unsubscribeAgent: (() => void) | null = null;
   constructor(
       private readonly options: GatewayOptions,
       private readonly deps: GatewayDependencies
@@ -35,21 +51,51 @@ export class GatewayServer {
       this.authTimeoutMs = options.authTimeoutMs ?? 5_000;
       this.allowedOrigins = options.allowedOrigins ?? new Set();
 
+      this.unsubscribeAgent = this.deps.agent.addEventListener?.((event) => {
+        this.deps.onLog?.({ type: "agent_event", event });
+        if (
+          event.type === "tool_started" ||
+          event.type === "tool_completed" ||
+          event.type === "tool_failed"
+        ) {
+          const status =
+            event.type === "tool_started"
+              ? "started"
+              : event.type === "tool_completed"
+                ? "completed"
+                : "failed";
+          this.broadcastSession(event.sessionId, {
+            type: "tool_event",
+            sessionId: event.sessionId,
+            tool: event.tool,
+            status,
+          });
+        }
+      }) ?? null;
+
       this.deps.confirmation?.setEmitter((prompt) => {
-        const sockets = this.sessionSockets.get(prompt.sessionId);
-        if (!sockets) return;
-        const frame: ServerFrame = {
+        this.deps.onLog?.({
+          type: "confirmation_requested",
+          sessionId: prompt.sessionId,
+          tool: prompt.tool,
+        });
+        this.broadcastSession(prompt.sessionId, {
           type: "confirmation_request",
           confirmationId: prompt.confirmationId,
           sessionId: prompt.sessionId,
           tool: prompt.tool,
           args: prompt.args,
           expiresAt: prompt.expiresAt,
-        };
-        for (const client of sockets) {
-          this.sendFrame(client, frame);
-        }
+        });
       });
+    }
+
+    private broadcastSession(sessionId: string, frame: ServerFrame): void {
+      const sockets = this.sessionSockets.get(sessionId);
+      if (!sockets) return;
+      for (const client of sockets) {
+        this.sendFrame(client, frame);
+      }
     }
     private verifyToken(candidate: string): boolean {
         const expectedBuf = Buffer.from(this.options.authToken.trim(), "utf-8");
@@ -86,9 +132,11 @@ export class GatewayServer {
         });
     this.wss.on("connection", (ws: WebSocket) => {
       let authenticated = false;
+      this.deps.onLog?.({ type: "client_connected" });
 
       const authTimer = setTimeout(() => {
         if (!authenticated) {
+          this.deps.onLog?.({ type: "client_rejected", reason: "AUTH_TIMEOUT" });
           this.sendFrame(ws, { type: "auth_error", message: "Authentication timeout." });
           ws.close(4001, "AUTH_TIMEOUT");
         }
@@ -96,6 +144,9 @@ export class GatewayServer {
 
       ws.on("close", () => {
         clearTimeout(authTimer);
+        if (authenticated) {
+          this.deps.onLog?.({ type: "client_disconnected" });
+        }
         for (const [sid, clients] of this.sessionSockets.entries()) {
           clients.delete(ws);
           if (clients.size === 0) this.sessionSockets.delete(sid);
@@ -109,25 +160,61 @@ export class GatewayServer {
           // Must authenticate first!
           if (!authenticated) {
             if (frame.type !== "auth" || !this.verifyToken(frame.token)) {
+              this.deps.onLog?.({ type: "client_rejected", reason: "INVALID_TOKEN" });
               this.sendFrame(ws, { type: "auth_error", message: "Invalid or missing auth token." });
               ws.close(4003, "UNAUTHORIZED");
               return;
             }
             authenticated = true;
             clearTimeout(authTimer);
+            this.deps.onLog?.({ type: "client_authenticated" });
             this.sendFrame(ws, { type: "auth_ok" });
             return;
           }
 
           // Authenticated message routing (stop & confirm bypass LaneQueue):
           if (frame.type === "stop") {
+            this.deps.onLog?.({ type: "stop_requested", sessionId: frame.sessionId });
             this.deps.killSwitch?.trigger(frame.sessionId);
             this.deps.onStop?.(frame.sessionId);
             return;
           }
 
           if (frame.type === "confirm") {
+            this.deps.onLog?.({
+              type: "confirmation_resolved",
+              confirmationId: frame.confirmationId,
+              approved: frame.approved,
+            });
             this.deps.confirmation?.resolve(frame.confirmationId, frame.approved);
+            return;
+          }
+
+          if (frame.type === "tools_list") {
+            const tools = (this.deps.registry?.list() ?? []).map((t) => ({
+              name: t.name,
+              permission: t.permission,
+              description: t.description,
+            }));
+            this.sendFrame(ws, { type: "tools_result", tools });
+            return;
+          }
+
+          if (frame.type === "history") {
+            const limit = frame.limit ?? 15;
+            const rawMsgs = this.deps.transcript
+              ? await this.deps.transcript.read(frame.sessionId)
+              : [];
+            const messages = rawMsgs.slice(-limit).map((m) => ({
+              role: m.role,
+              content: m.content,
+              ...(m.ts ? { ts: m.ts } : {}),
+            }));
+            this.sendFrame(ws, {
+              type: "history_result",
+              sessionId: frame.sessionId,
+              messages,
+            });
             return;
           }
 
@@ -173,15 +260,23 @@ export class GatewayServer {
   }
 
   async stop(): Promise<void> {
+    this.unsubscribeAgent?.();
+    this.unsubscribeAgent = null;
     this.deps.confirmation?.cancelAll();
     this.sessionSockets.clear();
-    await new Promise<void>((resolve) => {
-      if (!this.wss) return resolve();
-      this.wss.close(() => resolve());
-    });
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-    });
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        client.terminate();
+      }
+      await new Promise<void>((resolve) => {
+        this.wss!.close(() => resolve());
+      });
+    }
+    if (this.server) {
+      this.server.closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        this.server!.close(() => resolve());
+      });
+    }
   }
 }

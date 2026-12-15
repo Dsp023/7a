@@ -9,15 +9,25 @@ import { TranscriptService } from "./workspace/transcript.js";
 import { AuditLogService } from "./workspace/audit-log.js";
 import { ToolRegistry } from "./tools/tool-registry.js";
 import { get_current_time } from "./tools/builtins/get-current-time.tool.js";
+import { get_system_info } from "./tools/builtins/get-system-info.tool.js";
+import { createCronTool } from "./tools/builtins/cron.tool.js";
 import { AgentLoop } from "./agent/agent-loop.js";
 import { GatewayServer } from "./daemon/gateway.js";
+import { formatGatewayLogLine, renderBox, renderHeroTitle, tui } from "./cli/tui.js";
 import { CliChannel } from "./channels/cli.channel.js";
 import { MemoryFileService } from "./workspace/memory-file.js";
 import { SqliteIndexService } from "./workspace/sqlite-index.js";
 import { ContextBuilder } from "./agent/context-builder.js";
 import { createMemoryTools } from "./tools/memory/memory.tools.js";
 import { createWindowsTools } from "./tools/computer/windows.tool.js";
-import { createReadFileTool } from "./tools/filesystem/read-file.tool.js";
+import { createFilesystemTools } from "./tools/filesystem/filesystem.tools.js";
+import { createWebTools } from "./tools/web/web.tools.js";
+import { createShellTool } from "./tools/computer/shell.tool.js";
+import { createProcessTools } from "./tools/computer/process-manager.tool.js";
+import { createCodeAstTool } from "./tools/code/code-ast.tool.js";
+import { createPlanTool } from "./tools/builtins/plan.tool.js";
+import { normalizeAllowedRoots } from "./tools/filesystem/path-guard.js";
+import { seedStarterSkillsIfEmpty } from "./skills/starter-skills.js";
 import { KillSwitch } from "./security/kill-switch.js";
 import { ConfirmationService } from "./security/confirmation.js";
 import { PermissionService } from "./security/permissions.js";
@@ -185,19 +195,54 @@ async function main(): Promise<void> {
     const memoryFile = new MemoryFileService(paths, queue);
     const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
     const skillLock = new SkillLockService(paths.skillsLockPath);
+    await seedStarterSkillsIfEmpty(paths.skillsDir, skillLock);
     const skillLoader = new SkillLoader(paths.skillsDir, skillLock);
-    const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex, skillLoader);
+    const allowedRoots = normalizeAllowedRoots([
+      paths.workspaceDir,
+      ...config.security.allowedPaths,
+    ]);
+    const existingAllowedRoots: string[] = [];
+    for (const dir of allowedRoots) {
+      try {
+        const st = await fs.stat(dir);
+        if (st.isDirectory()) existingAllowedRoots.push(dir);
+      } catch {
+        // Skip optional default folders not present on this host
+      }
+    }
+
+    const contextBuilder = new ContextBuilder(
+      memoryFile,
+      sqliteIndex,
+      skillLoader,
+      existingAllowedRoots
+    );
     const killSwitch = new KillSwitch();
     const confirmation = new ConfirmationService({ timeoutMs: 60_000 });
     const permissions = new PermissionService(confirmation, config.security.permissionMode);
     const budget = new BudgetService(paths.usageLogPath, config.budget.monthlyBudgetInr);
     await budget.loadCurrentMonthSpend();
 
+    let agentRef: AgentLoop | null = null;
+    const cron = new CronService(path.join(paths.workspaceDir, "schedules.json"), async (job) => {
+      if (agentRef) {
+        await agentRef.runTurn(`cron:${job.id}`, job.prompt);
+      }
+    });
+
     const registry = new ToolRegistry();
     registry.register(get_current_time);
+    registry.register(get_system_info);
+    registry.register(createPlanTool());
+    registry.register(createCronTool(cron));
     for (const t of createMemoryTools(memoryFile, sqliteIndex)) registry.register(t);
     for (const t of createWindowsTools()) registry.register(t);
-    registry.register(createReadFileTool(paths.workspaceDir));
+    for (const t of createWebTools()) registry.register(t);
+    for (const t of createFilesystemTools(allowedRoots)) registry.register(t);
+    registry.register(createCodeAstTool(allowedRoots));
+    registry.register(createShellTool(allowedRoots));
+    const processTools = createProcessTools(allowedRoots);
+    for (const t of processTools.tools) registry.register(t);
     registry.register(createLoadSkillTool(skillLoader));
 
     const llm = await createConfiguredLLMProvider(config, cliCtx.credentials);
@@ -222,8 +267,10 @@ async function main(): Promise<void> {
       budget,
       compaction,
       modelName: primaryParsed.model,
+      maxIterations: config.agent.maxIterations,
       dryRun: config.security.dryRun,
     });
+    agentRef = agent;
 
     const subAgentManager = new SubAgentManager({
       runChild: (childSessionId, task, allowedTools, depth) =>
@@ -234,33 +281,88 @@ async function main(): Promise<void> {
     });
     registry.register(createSessionsSpawnTool(subAgentManager));
 
-    const cron = new CronService(path.join(paths.workspaceDir, "schedules.json"), async (job) => {
-      await agent.runTurn(`cron:${job.id}`, job.prompt);
-    });
     cron.start(30_000);
 
     const gateway = new GatewayServer(
       { host: config.gateway.host, port: config.gateway.port, authToken },
-      { agent, killSwitch, confirmation }
+      {
+        agent,
+        killSwitch,
+        confirmation,
+        registry,
+        transcript,
+        onLog: (entry) => {
+          const line = formatGatewayLogLine(entry);
+          if (line) console.log(line);
+        },
+      }
     );
 
     const addr = await gateway.start();
-    console.log(`🚀 7A Gateway listening on ws://${addr.host}:${addr.port}`);
-    console.log(`📁 Workspace: ${paths.workspaceDir}`);
-    console.log(`⚙️  Config: ${cliCtx.configPath}`);
-    console.log(`🧠 Primary Model: ${config.agent.model.primary}`);
-    if (config.agent.model.fallbacks.length > 0) {
-      console.log(`🛟 Fallbacks: ${config.agent.model.fallbacks.join(" -> ")}`);
-    }
+    const [skillsList, cronJobs] = await Promise.all([
+      skillLoader.listIndex(),
+      cron.list(),
+    ]);
 
-    process.on("SIGINT", async () => {
+    const dashboardRows = [
+      { label: "Status", value: `${tui.badge("ONLINE", "green")}  ${tui.cyan(tui.bold(`ws://${addr.host}:${addr.port}`))}` },
+      { label: "Primary LLM", value: tui.violet(tui.bold(config.agent.model.primary)) },
+      ...(config.agent.model.fallbacks.length > 0
+        ? [{ label: "Fallbacks", value: tui.blue(config.agent.model.fallbacks.join(" -> ")) }]
+        : []),
+      {
+        label: "Security",
+        value: `${tui.amber(config.security.permissionMode)}${config.security.dryRun ? tui.red(" (dry-run)") : ""}`,
+      },
+      {
+        label: "Budget Cap",
+        value:
+          config.budget.monthlyBudgetInr !== null
+            ? tui.peach(`₹${config.budget.monthlyBudgetInr.toFixed(2)}/mo`)
+            : tui.green("unlimited"),
+      },
+      {
+        label: "Capabilities",
+        value: `${tui.violet(String(registry.list().length))} tools · ${tui.cyan(String(skillsList.length))} skills · ${tui.amber(String(cronJobs.length))} cron · ${tui.blue(String(existingAllowedRoots.length))} dirs`,
+      },
+      { label: "Workspace", value: tui.dim(paths.workspaceDir) },
+      { label: "Config", value: tui.dim(cliCtx.configPath) },
+    ];
+
+    console.log();
+    console.log(renderHeroTitle("Gateway Daemon Console · Live Telemetry"));
+    console.log();
+    console.log(
+      renderBox(
+        "7A Gateway Daemon",
+        dashboardRows,
+        "Shortcuts: Ctrl+C shut down cleanly · Start chat with: 7a chat",
+        "cyan"
+      )
+    );
+    console.log();
+
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) {
+        process.exit(0);
+      }
+      shuttingDown = true;
       console.log("\nShutting down 7A Gateway...");
+      const forceTimer = setTimeout(() => process.exit(0), 1_500);
+      forceTimer.unref();
+
+      killSwitch.trigger();
       cron.stop();
+      await processTools.manager.stopAll();
       confirmation.cancelAll();
-      sqliteIndex.close();
       await gateway.stop();
+      sqliteIndex.close();
       process.exit(0);
-    });
+    };
+
+    process.once("SIGINT", () => void shutdown());
+    process.once("SIGTERM", () => void shutdown());
     return;
   }
 
@@ -272,6 +374,7 @@ async function main(): Promise<void> {
     const cli = new CliChannel({
       wsUrl: `ws://${config.gateway.host}:${config.gateway.port}`,
       authToken,
+      model: config.agent.model.primary,
       ...(sessionId ? { sessionId } : {}),
     });
 

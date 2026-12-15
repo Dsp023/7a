@@ -58,6 +58,14 @@ const ProviderEntrySchema = z.object({
   baseUrl: z.string().url().optional(),
 });
 
+export const DEFAULT_ALLOWED_PATHS = [
+  "~/.7a/workspace",
+  "~/Desktop",
+  "~/OneDrive/Desktop",
+  "~/Documents",
+  "~/Downloads",
+];
+
 export const SevenAConfigSchema = z.object({
   version: z.literal(1).default(1),
   agent: z
@@ -70,10 +78,12 @@ export const SevenAConfigSchema = z.object({
         })
         .default({ primary: "gemini/gemini-2.5-flash", fallbacks: [] }),
       compactionModel: z.string().min(3).optional(),
+      maxIterations: z.number().int().min(1).max(50).default(25),
     })
     .default({
       workspace: "~/.7a/workspace",
       model: { primary: "gemini/gemini-2.5-flash", fallbacks: [] },
+      maxIterations: 25,
     }),
   providers: z
     .object({
@@ -121,8 +131,13 @@ export const SevenAConfigSchema = z.object({
     .object({
       permissionMode: z.enum(["standard", "trusted"]).default("standard"),
       dryRun: z.boolean().default(false),
+      allowedPaths: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_PATHS),
     })
-    .default({ permissionMode: "standard", dryRun: false }),
+    .default({
+      permissionMode: "standard",
+      dryRun: false,
+      allowedPaths: DEFAULT_ALLOWED_PATHS,
+    }),
 });
 
 export type SevenAConfig = z.infer<typeof SevenAConfigSchema>;
