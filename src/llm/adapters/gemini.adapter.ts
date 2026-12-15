@@ -16,6 +16,18 @@ export interface GeminiAdapterOptions {
   fetchFn?: typeof fetch;
 }
 
+const UNSUPPORTED_GEMINI_SCHEMA_KEYS = new Set([
+  "$schema",
+  "additionalProperties",
+  "default",
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum",
+  "pattern",
+  "format",
+]);
+
 // Strip JSON Schema keywords that Gemini's functionDeclarations reject
 function sanitizeGeminiSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) {
@@ -24,7 +36,15 @@ function sanitizeGeminiSchema(schema: unknown): unknown {
   if (schema && typeof schema === "object") {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(schema)) {
-      if (key === "$schema" || key === "additionalProperties") continue;
+      if (UNSUPPORTED_GEMINI_SCHEMA_KEYS.has(key)) continue;
+      if (key === "properties" && val && typeof val === "object" && !Array.isArray(val)) {
+        const props: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(val)) {
+          props[propName] = sanitizeGeminiSchema(propSchema);
+        }
+        out.properties = props;
+        continue;
+      }
       out[key] = sanitizeGeminiSchema(val);
     }
     return out;
@@ -127,7 +147,8 @@ export class GeminiAdapter implements LLMProvider {
   }
 
   async generateResponse(request: LLMRequest): Promise<LLMResponse> {
-    const model = request.model ?? this.model;
+    const rawModel = (request.model ?? this.model).trim().replace(/^["']|["']$/g, "");
+    const model = rawModel.replace(/^models\//, "");
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent`;
@@ -142,13 +163,15 @@ export class GeminiAdapter implements LLMProvider {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
 
-    if (!res.ok) {
-      throw new AppError(
-        `Gemini API request failed with status ${res.status}`,
-        res.status >= 500 ? 502 : 400,
-        "INTERNAL_ERROR"
-      );
-    }
+   if (!res.ok) {
+  const errBody = await res.text().catch(() => "");
+  console.error(`[GeminiAdapter] HTTP ${res.status}:`, errBody.slice(0, 500));
+  throw new AppError(
+    `Gemini API request failed with status ${res.status}`,
+    res.status >= 500 ? 502 : 400,
+    "INTERNAL_ERROR"
+  );
+}
 
     const data = (await res.json()) as {
       candidates?: Array<{

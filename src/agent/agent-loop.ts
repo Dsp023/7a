@@ -103,15 +103,16 @@ export class AgentLoop {
             messages: promptMessages,
             tools: this.deps.registry.toDefinitions(allowedTools),
           });
-        }
-        catch {
-          return {
-            success: false,
-            runId,
-            error: "LLM_UNAVAILABLE",
-            iterations: iteration,
-          };
-        }
+                }
+        catch (err: unknown) {
+        console.error("[AgentLoop] LLM call failed:", redactSecrets(err));
+        return {
+          success: false,
+          runId,
+          error: "LLM_UNAVAILABLE",
+          iterations: iteration,
+        };
+      }
         await this.deps.auditlog.append({
           event: "llm_response",
           sessionId,

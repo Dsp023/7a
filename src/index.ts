@@ -85,8 +85,9 @@ const agent = new AgentLoop({
     const gateway = new GatewayServer({ port: env.GATEWAY_PORT, authToken }, { agent });
 
     const addr = await gateway.start();
-    console.log(` 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);
+    console.log(`🚀 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);
     console.log(`📁 Workspace: ${paths.workspaceDir}`);
+    console.log(`🧠 LLM Provider: ${llm.name} (model: ${JSON.stringify(env.LLM_MODEL)})`);
 
     process.on("SIGINT", async () => {
       console.log("\nShutting down 7A Gateway...");
