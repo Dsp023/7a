@@ -11,6 +11,7 @@ import { ContextBuilder } from "./context-builder.js";
 import { KillSwitch } from "../security/kill-switch.js";
 import { PermissionService } from "../security/permissions.js";
 import { BudgetService } from "../workspace/budget.js";
+import { CompactionService } from "./compaction.js";
 
 function wrapUntrusted(value: unknown): string {
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
@@ -27,6 +28,7 @@ export interface AgentDependencies {
   killSwitch?: KillSwitch;
   permissions?: PermissionService;
   budget?: BudgetService;
+  compaction?: CompactionService;
   modelName?: string;
   maxIterations?: number;
   dryRun?: boolean;
@@ -69,7 +71,7 @@ export class AgentLoop {
   ): Promise<AgentRunResult> {
     return this.deps.queue.enqueue(`session:${sessionId}`, async () => {
       const runId = `run_${crypto.randomUUID().slice(0, 8)}`;
-      const messages = await this.deps.transcript.read(sessionId);
+      let messages = await this.deps.transcript.read(sessionId);
       const userMsg: TranscriptMessage = {
         sessionId,
         runId,
@@ -133,6 +135,10 @@ export class AgentLoop {
             error: "BUDGET_EXCEEDED",
             iterations: iteration,
           };
+        }
+
+        if (this.deps.compaction) {
+          messages = await this.deps.compaction.maybeFlush(sessionId, messages);
         }
 
         let response: LLMResponse;

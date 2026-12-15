@@ -15,6 +15,8 @@ export type AuditEvent =
 | "confirmation_denied_or_blocked"
 | "memory_retrieved"
 | "memory_written"
+| "compaction_flushed"
+| "subagent_spawned"
 | "kill_switch_triggered"
 | "agent_completed"
 | "agent_stopping";

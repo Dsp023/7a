@@ -27,6 +27,7 @@ import { BudgetService } from "./workspace/budget.js";
 import { SkillLockService } from "./skills/skill-lock.js";
 import { SkillLoader } from "./skills/skill-loader.js";
 import { createLoadSkillTool } from "./tools/skills/load-skill.tool.js";
+import { CompactionService } from "./agent/compaction.js";
 function createProvider(): LLMProvider {
   if (env.LLM_PROVIDER === "gemini") {
     if (!env.LLM_API_KEY) {
@@ -89,6 +90,13 @@ registry.register(createReadFileTool(paths.workspaceDir));
 registry.register(createLoadSkillTool(skillLoader));
 
 const llm = createProvider();
+const compaction = new CompactionService({
+  llm,
+  memoryFile,
+  sqliteIndex,
+  transcript,
+  auditlog,
+});
 const agent = new AgentLoop({
   llm,
   registry,
@@ -99,6 +107,7 @@ const agent = new AgentLoop({
   killSwitch,
   permissions,
   budget,
+  compaction,
   modelName: env.LLM_MODEL,
   dryRun: env.DRY_RUN,
 });
