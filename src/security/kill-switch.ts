@@ -4,7 +4,16 @@
  */
 export class KillSwitch {
   private readonly stoppedSessions = new Set<string>();
+  private readonly childToParent = new Map<string, string>();
   private globalStop = false;
+
+  registerParent(childSessionId: string, parentSessionId: string): void {
+    this.childToParent.set(childSessionId, parentSessionId);
+  }
+
+  unregisterChild(childSessionId: string): void {
+    this.childToParent.delete(childSessionId);
+  }
 
   trigger(sessionId?: string): void {
     if (sessionId) {
@@ -15,7 +24,11 @@ export class KillSwitch {
   }
 
   isActive(sessionId: string): boolean {
-    return this.globalStop || this.stoppedSessions.has(sessionId);
+    if (this.globalStop || this.stoppedSessions.has(sessionId)) {
+      return true;
+    }
+    const parentId = this.childToParent.get(sessionId);
+    return parentId ? this.isActive(parentId) : false;
   }
 
   clear(sessionId?: string): void {

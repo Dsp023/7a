@@ -39,6 +39,7 @@ export interface AgentRunResult {
   message?: string;
   error?: string;
   iterations: number;
+  untrustedContentSeen?: boolean;
 }
 export async function executeWithTimeout<T>(
   fn: () => Promise<T>,
@@ -67,7 +68,8 @@ export class AgentLoop {
   async runTurn(
     sessionId: string,
     userText: string,
-    allowedTools?: Set<string>
+    allowedTools?: Set<string>,
+    depth = 0
   ): Promise<AgentRunResult> {
     return this.deps.queue.enqueue(`session:${sessionId}`, async () => {
       const runId = `run_${crypto.randomUUID().slice(0, 8)}`;
@@ -199,6 +201,7 @@ export class AgentLoop {
             runId,
             message: response.content,
             iterations: iteration,
+            untrustedContentSeen,
           };
         }
         const assistantCallMsg: TranscriptMessage = {
@@ -266,7 +269,13 @@ export class AgentLoop {
           const startedAt = Date.now();
           try {
             const result = await executeWithTimeout(
-              () => tool.execute(parsed.data),
+              () =>
+                tool.execute(parsed.data, {
+                  sessionId,
+                  runId,
+                  depth,
+                  activeAllowedTools,
+                }),
               tool.timeoutMs
             );
             await this.deps.auditlog.append({
@@ -278,7 +287,13 @@ export class AgentLoop {
               result: JSON.stringify(redactSecrets(result)),
               durationMs: Date.now() - startedAt,
             });
-            if (tool.returnUntrustedContent) {
+            const resultTainted = Boolean(
+              tool.returnUntrustedContent ||
+                (result &&
+                  typeof result === "object" &&
+                  (result as { untrustedContentSeen?: unknown }).untrustedContentSeen === true)
+            );
+            if (resultTainted) {
               untrustedContentSeen = true;
             }
             // Narrow activeAllowedTools when load_skill succeeds (never escalate permissions)
@@ -302,7 +317,7 @@ export class AgentLoop {
                 );
               }
             }
-            await observe(call.id, result, Boolean(tool.returnUntrustedContent));
+            await observe(call.id, result, resultTainted);
           } catch (err: unknown) {
             const code = err instanceof AppError ? err.code : "TOOL_EXECUTION_FAILED";
             await this.deps.auditlog.append({

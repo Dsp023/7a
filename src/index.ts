@@ -28,6 +28,8 @@ import { SkillLockService } from "./skills/skill-lock.js";
 import { SkillLoader } from "./skills/skill-loader.js";
 import { createLoadSkillTool } from "./tools/skills/load-skill.tool.js";
 import { CompactionService } from "./agent/compaction.js";
+import { SubAgentManager } from "./agent/subagent.js";
+import { createSessionsSpawnTool } from "./tools/skills/sessions-spawn.tool.js";
 function createProvider(): LLMProvider {
   if (env.LLM_PROVIDER === "gemini") {
     if (!env.LLM_API_KEY) {
@@ -111,6 +113,15 @@ const agent = new AgentLoop({
   modelName: env.LLM_MODEL,
   dryRun: env.DRY_RUN,
 });
+
+const subAgentManager = new SubAgentManager({
+  runChild: (childSessionId, task, allowedTools, depth) =>
+    agent.runTurn(childSessionId, task, allowedTools, depth),
+  allToolNames: () => registry.list().map((t) => t.name),
+  auditlog,
+  killSwitch,
+});
+registry.register(createSessionsSpawnTool(subAgentManager));
     const gateway = new GatewayServer(
       { port: env.GATEWAY_PORT, authToken },
       { agent, killSwitch, confirmation }
