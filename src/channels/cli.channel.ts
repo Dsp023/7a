@@ -96,11 +96,12 @@ export class CliChannel implements ChannelAdapter {
             `${tui.cyan("/tools".padEnd(16))} List registered tools on gateway`,
             `${tui.cyan("/history".padEnd(16))} Show recent messages in session`,
             `${tui.cyan("/session <id>".padEnd(16))} Switch conversation session`,
+            `${tui.cyan("/select".padEnd(16))} Toggle mouse select/wheel scroll (^Y)`,
             `${tui.cyan("/clear".padEnd(16))} Clear conversation thread (^L)`,
             `${tui.cyan("/stop".padEnd(16))} Abort active turn via KillSwitch (^C)`,
             `${tui.cyan("/exit".padEnd(16))} Disconnect CLI`,
           ],
-          "Shortcuts: ^C KillSwitch · ^K Commands · Tab Complete · ^G Help · ^S Status"
+          "Scroll: Mouse Wheel · PgUp/PgDn · Ctrl/Shift+Up/Dn · Shift+Drag or ^Y to select"
         ),
         "",
       ].join("\n")
@@ -219,6 +220,20 @@ export class CliChannel implements ChannelAdapter {
           } else {
             output.write("\x1b[2J\x1b[H");
             if (!this.waitingForTurn) this.showFallbackPrompt();
+          }
+          return;
+        }
+
+        if (line === "/select") {
+          if (this.dock) {
+            const selectActive = this.dock.toggleSelectMode();
+            this.emitFeed(
+              selectActive
+                ? `\n${tui.amber("✎ Select Mode ON:")} drag to copy text; press ^Y or Esc to resume wheel scroll.\n`
+                : `\n${tui.green("✓")} Mouse wheel scroll restored.\n`
+            );
+          } else if (!this.waitingForTurn) {
+            this.showFallbackPrompt();
           }
           return;
         }

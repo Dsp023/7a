@@ -500,6 +500,7 @@ export const SLASH_COMMAND_LIST = [
   "/tools",
   "/history",
   "/session",
+  "/select",
   "/clear",
   "/stop",
   "/exit",
@@ -568,9 +569,10 @@ export interface BottomPromptOptions {
 /**
  * Full-viewport Alternate Screen TUI (`\x1b[?1049h`):
  *  - Rows 1..2:   Pinned Top Bar (`7A | gateway | model ... session HH:MM:SS`)
- *  - Rows 3..H-3: Virtual scrollable thread viewport (Mouse wheel + PgUp/PgDn)
- *  - Rows H-2..H: Pinned hairline divider + `> _` input prompt + shortcut bar
- * Guarantees the input box NEVER scrolls away regardless of output length or mouse scrolling.
+ *  - Rows 3..H-4: Virtual scrollable thread viewport (Mouse wheel + PgUp/PgDn + Ctrl/Shift+Up/Dn)
+ *  - Rows H-3..H: Pinned hairline divider + `> _` input prompt + shortcut bar
+ * Mouse wheel scroll is enabled by default (`\x1b[?1000h\x1b[?1006h`); hold Shift+Drag to select
+ * text anytime or press `^Y` / `/select` to toggle Select Mode for drag-highlighting without Shift.
  */
 export class BottomPromptTui {
   private readonly inStream: NodeJS.ReadStream;
@@ -582,6 +584,7 @@ export class BottomPromptTui {
   private history: string[] = [];
   private historyIdx = -1;
   private mounted = false;
+  private mouseScrollEnabled = true;
   private busy = false;
   private busyLabel = "";
   private busyStartedAt = 0;
@@ -596,6 +599,11 @@ export class BottomPromptTui {
 
   private readonly onDataBound = (chunk: Buffer | string) => this.handleKeyChunk(chunk);
   private readonly onResizeBound = () => this.renderAll();
+  private readonly onProcessExitBound = () => {
+    if (this.mounted) {
+      this.outStream.write("\x1b[?1000l\x1b[?1006l\x1b[?1049l");
+    }
+  };
 
   constructor(private readonly options: BottomPromptOptions) {
     this.inStream = options.input ?? defaultStdin;
@@ -609,6 +617,14 @@ export class BottomPromptTui {
     return this.buffer;
   }
 
+  get currentScrollOffset(): number {
+    return this.scrollOffset;
+  }
+
+  get isMouseScrollEnabled(): boolean {
+    return this.mouseScrollEnabled;
+  }
+
   private get dims(): { rows: number; cols: number; feedHeight: number } {
     const rows = Math.max(14, this.outStream.rows ?? 30);
     const cols = Math.max(54, this.outStream.columns ?? 100);
@@ -618,9 +634,10 @@ export class BottomPromptTui {
   mount(): void {
     if (this.mounted) return;
     this.mounted = true;
+    this.mouseScrollEnabled = true;
 
-    // Enter alternate screen buffer (keep mouse free so native text selection works!)
-    this.outStream.write("\x1b[?1049h\x1b[2J\x1b[H");
+    // Enter alternate screen + SGR mouse wheel tracking (`^Y` toggles Select Mode; `Shift+Drag` selects anytime)
+    this.outStream.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
     if (typeof this.inStream.setRawMode === "function") {
       this.inStream.setRawMode(true);
     }
@@ -628,6 +645,7 @@ export class BottomPromptTui {
     this.inStream.setEncoding("utf-8");
     this.inStream.on("data", this.onDataBound);
     this.outStream.on("resize", this.onResizeBound);
+    process.once("exit", this.onProcessExitBound);
 
     this.clockTimer = setInterval(() => {
       if (this.mounted) {
@@ -654,13 +672,30 @@ export class BottomPromptTui {
 
     this.inStream.off("data", this.onDataBound);
     this.outStream.off("resize", this.onResizeBound);
+    process.off("exit", this.onProcessExitBound);
     if (typeof this.inStream.setRawMode === "function") {
       this.inStream.setRawMode(false);
     }
     this.inStream.pause();
 
-    // Exit alternate screen cleanly
-    this.outStream.write("\x1b[?1049l");
+    // Disable mouse tracking and exit alternate screen cleanly
+    this.outStream.write("\x1b[?1000l\x1b[?1006l\x1b[?1049l");
+  }
+
+  /**
+   * Toggles between Mouse Wheel Scroll mode and native Drag-to-Select mode.
+   * Returns `true` when Select Mode is active (mouse tracking disabled).
+   */
+  toggleSelectMode(forceSelect?: boolean): boolean {
+    const nextSelectMode = forceSelect !== undefined ? forceSelect : this.mouseScrollEnabled;
+    this.mouseScrollEnabled = !nextSelectMode;
+    if (this.mounted) {
+      this.outStream.write(
+        this.mouseScrollEnabled ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1000l\x1b[?1006l"
+      );
+      this.drawBottomDockOnly();
+    }
+    return !this.mouseScrollEnabled;
   }
 
   clearFeed(): void {
@@ -674,12 +709,16 @@ export class BottomPromptTui {
       console.log(text);
       return;
     }
+    const prevWrappedCount = this.scrollOffset > 0 ? this.getWrappedLines(this.dims.cols).length : 0;
     const lines = text.split(/\r?\n/);
     this.feedLines.push(...lines);
     if (this.feedLines.length > 4000) {
       this.feedLines.splice(0, this.feedLines.length - 4000);
     }
-    this.scrollOffset = 0;
+    if (this.scrollOffset > 0) {
+      const nextWrappedCount = this.getWrappedLines(this.dims.cols).length;
+      this.scrollOffset = Math.max(0, this.scrollOffset + (nextWrappedCount - prevWrappedCount));
+    }
     this.renderAll();
   }
 
@@ -736,6 +775,16 @@ export class BottomPromptTui {
     }
   }
 
+  private scrollToEdge(edge: "top" | "bottom"): void {
+    const { cols, feedHeight } = this.dims;
+    const maxScroll = Math.max(0, this.getWrappedLines(cols).length - feedHeight);
+    const next = edge === "top" ? maxScroll : 0;
+    if (next !== this.scrollOffset) {
+      this.scrollOffset = next;
+      this.renderAll();
+    }
+  }
+
   private getWrappedLines(cols: number): string[] {
     const out: string[] = [];
     for (const raw of this.feedLines) {
@@ -769,6 +818,10 @@ export class BottomPromptTui {
       const tag = ` ${tui.amber("⚠ Confirmation required — type y or n + Enter")} `;
       const rest = Math.max(2, cols - stripAnsi(tag).length - 2);
       botDivider = `${tui.amber("──")}${tag}${tui.amber("─".repeat(rest))}`;
+    } else if (!this.mouseScrollEnabled) {
+      const tag = ` ${tui.amber("SELECT MODE — drag to copy")} ${tui.gray("(^Y or Esc for wheel scroll)")} `;
+      const rest = Math.max(2, cols - stripAnsi(tag).length - 2);
+      botDivider = `${tui.amber("──")}${tag}${tui.amber("─".repeat(rest))}`;
     } else if (this.busy) {
       const frame = SPINNER_FRAMES[this.spinnerIdx % SPINNER_FRAMES.length]!;
       const elapsedSec = (Date.now() - this.busyStartedAt) / 1000;
@@ -777,7 +830,7 @@ export class BottomPromptTui {
       const rest = Math.max(2, cols - stripAnsi(tag).length - 2);
       botDivider = `${tui.hairline("──")}${tag}${tui.hairline("─".repeat(rest))}`;
     } else if (this.scrollOffset > 0) {
-      const tag = ` ${tui.amber(`↑ ${this.scrollOffset} lines above`)} ${tui.gray("(PgDn / scroll down)")} `;
+      const tag = ` ${tui.amber(`↑ ${this.scrollOffset} lines above`)} ${tui.gray("(Wheel / PgDn to scroll)")} `;
       const rest = Math.max(2, cols - stripAnsi(tag).length - 2);
       botDivider = `${tui.hairline("──")}${tag}${tui.hairline("─".repeat(rest))}`;
     } else {
@@ -809,6 +862,7 @@ export class BottomPromptTui {
       sc("Tab", "Complete"),
       sc("^G", "Help"),
       sc("PgUp/Dn", "Scroll"),
+      sc("^Y", this.mouseScrollEnabled ? "Select" : "Wheel"),
     ].join("   ");
 
     const rTopDiv = rows - 3;
@@ -889,8 +943,9 @@ export class BottomPromptTui {
         const m = /^\x1b\[<(\d+);\d+;\d+[Mm]/.exec(data.slice(i));
         if (m) {
           const btn = Number(m[1]);
-          if (btn === 64) this.scrollBy(3); // Wheel up
-          else if (btn === 65) this.scrollBy(-3); // Wheel down
+          if ((btn & 64) !== 0) {
+            this.scrollBy((btn & 1) === 0 ? 3 : -3);
+          }
           i += m[0].length;
           continue;
         }
@@ -899,6 +954,12 @@ export class BottomPromptTui {
       if (ch === "\x03") {
         this.options.onInterrupt();
         return;
+      }
+
+      if (ch === "\x19") {
+        this.toggleSelectMode();
+        i++;
+        continue;
       }
 
       if (ch === "\x0b") {
@@ -969,6 +1030,14 @@ export class BottomPromptTui {
 
       if (ch === "\x1b") {
         const rest = data.slice(i);
+        // Bare Escape exits Select Mode back to Mouse Wheel Scroll mode
+        if (rest.length === 1) {
+          if (!this.mouseScrollEnabled) {
+            this.toggleSelectMode(false);
+          }
+          i++;
+          continue;
+        }
         // PgUp / PgDn scrolling
         if (rest.startsWith("\x1b[5~")) {
           const { feedHeight } = this.dims;
@@ -980,6 +1049,23 @@ export class BottomPromptTui {
           const { feedHeight } = this.dims;
           this.scrollBy(-Math.max(3, Math.floor(feedHeight / 2)));
           i += 4;
+          continue;
+        }
+        // Shift/Alt/Ctrl + Up/Down scrolling & Ctrl+Home/End jump
+        const modArrow = /^\x1b\[1;[235678]([AB])/.exec(rest);
+        if (modArrow) {
+          this.scrollBy(modArrow[1] === "A" ? 3 : -3);
+          i += modArrow[0].length;
+          continue;
+        }
+        if (rest.startsWith("\x1b[1;5H")) {
+          this.scrollToEdge("top");
+          i += 6;
+          continue;
+        }
+        if (rest.startsWith("\x1b[1;5F")) {
+          this.scrollToEdge("bottom");
+          i += 6;
           continue;
         }
         if (rest.startsWith("\x1b[A") || rest.startsWith("\x1bOA")) {

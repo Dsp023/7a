@@ -1,6 +1,6 @@
 {
   "name": "7a-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local-first personal AI agent daemon with isolated per-user memory, multi-LLM failover, terminal TUI, and Telegram phone control",
   "type": "module",
   "main": "dist/index.js",

@@ -1,5 +1,7 @@
+import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
+  BottomPromptTui,
   autocompleteSlashCommand,
   computeInputViewport,
   formatGatewayLogLine,
@@ -107,5 +109,64 @@ describe("7A Minimal Architectural Terminal UI", () => {
         }) ?? ""
       )
     ).toContain("get_system_info · 4ms");
+  });
+
+  it("BottomPromptTui supports mouse wheel, keyboard scroll, and ^Y Select Mode toggle", () => {
+    const input = new PassThrough() as unknown as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+    input.setRawMode = () => {};
+    const outputChunks: string[] = [];
+    const output = new PassThrough() as unknown as NodeJS.WriteStream & { rows: number; columns: number };
+    output.rows = 16;
+    output.columns = 80;
+    output.on("data", (d: Buffer | string) => outputChunks.push(d.toString()));
+
+    const tuiDock = new BottomPromptTui({
+      input,
+      output,
+      sessionId: "s_test",
+      model: "gemini/gemini-2.5-flash",
+      wsUrl: "ws://127.0.0.1:7171",
+      onSubmit: () => {},
+      onInterrupt: () => {},
+    });
+
+    tuiDock.mount();
+    expect(outputChunks.join("")).toContain("\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+
+    // Feed 30 lines so viewport (feedHeight = 10) has 20 scrollable lines
+    tuiDock.printFeed(Array.from({ length: 30 }, (_, idx) => `Line ${idx + 1}`).join("\n"));
+    expect(tuiDock.currentScrollOffset).toBe(0);
+
+    // SGR mouse wheel up (\x1b[<64;10;10M) scrolls up 3 lines
+    input.emit("data", "\x1b[<64;10;10M");
+    expect(tuiDock.currentScrollOffset).toBe(3);
+
+    // Shift+Up scrolls up 3 more, PgDn scrolls back down
+    input.emit("data", "\x1b[1;2A");
+    expect(tuiDock.currentScrollOffset).toBe(6);
+    input.emit("data", "\x1b[6~");
+    expect(tuiDock.currentScrollOffset).toBe(1);
+
+    // Ctrl+Home / Ctrl+End jump to top & bottom
+    input.emit("data", "\x1b[1;5H");
+    expect(tuiDock.currentScrollOffset).toBe(20);
+    input.emit("data", "\x1b[1;5F");
+    expect(tuiDock.currentScrollOffset).toBe(0);
+
+    // ^Y toggles Select Mode (disables mouse capture), Esc restores mouse wheel
+    outputChunks.length = 0;
+    input.emit("data", "\x19");
+    expect(tuiDock.isMouseScrollEnabled).toBe(false);
+    expect(outputChunks.join("")).toContain("\x1b[?1000l\x1b[?1006l");
+    expect(stripAnsi(outputChunks.join(""))).toContain("SELECT MODE");
+
+    outputChunks.length = 0;
+    input.emit("data", "\x1b");
+    expect(tuiDock.isMouseScrollEnabled).toBe(true);
+    expect(outputChunks.join("")).toContain("\x1b[?1000h\x1b[?1006h");
+
+    outputChunks.length = 0;
+    tuiDock.unmount();
+    expect(outputChunks.join("")).toContain("\x1b[?1000l\x1b[?1006l\x1b[?1049l");
   });
 });
