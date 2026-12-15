@@ -1,39 +1,65 @@
 {
- "name": "7a",
- "version": "0.1.0",
- "description": "Local-first personal AI agent",
- "type": "module",
- "main": "dist/index.js",
- "bin": {
-  "7a": "./dist/index.js"
- },
- "scripts": {
-  "build": "tsc",
-  "start": "node dist/index.js",
-  "launch": "node dist/index.js launch",
-  "configure": "node dist/index.js configure",
-  "models": "node dist/index.js models",
-  "doctor": "node dist/index.js doctor",
-  "status": "node dist/index.js status",
-  "sessions": "node dist/index.js sessions",
-  "cron": "node dist/index.js cron",
-  "logs": "node dist/index.js logs",
-  "daemon": "node dist/index.js gateway start",
-  "chat": "node dist/index.js chat",
-  "stats": "node dist/index.js stats",
-  "rebuild": "node dist/index.js memory index",
-  "test": "vitest run"
- },
- "dependencies": {
-  "better-sqlite3": "^13.2.0",
-  "ws": "^8.23.1",
-  "zod": "^4.6.7"
- },
- "devDependencies": {
-  "@types/better-sqlite3": "^9.6.0",
-  "@types/node": "^22.0.0",
-  "@types/ws": "^8.18.2",
-  "typescript": "^5.9.0",
-  "vitest": "^3.2.0"
- }
+  "name": "7a-agent",
+  "version": "0.1.0",
+  "description": "Local-first personal AI agent daemon with isolated per-user memory, multi-LLM failover, terminal TUI, and Telegram phone control",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "7a": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "keywords": [
+    "ai-agent",
+    "cli",
+    "local-first",
+    "llm",
+    "gemini",
+    "claude",
+    "ollama",
+    "telegram",
+    "sqlite"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dsp023/7a.git"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build && npm test",
+    "start": "node dist/index.js",
+    "launch": "node dist/index.js launch",
+    "configure": "node dist/index.js configure",
+    "models": "node dist/index.js models",
+    "doctor": "node dist/index.js doctor",
+    "status": "node dist/index.js status",
+    "sessions": "node dist/index.js sessions",
+    "cron": "node dist/index.js cron",
+    "telegram": "node dist/index.js telegram",
+    "logs": "node dist/index.js logs",
+    "daemon": "node dist/index.js gateway start",
+    "chat": "node dist/index.js chat",
+    "stats": "node dist/index.js stats",
+    "rebuild": "node dist/index.js memory index",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "typescript": "^5.9.0",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
+    "vitest": "^3.2.0"
+  }
 }

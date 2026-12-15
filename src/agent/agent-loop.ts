@@ -18,6 +18,20 @@ function wrapUntrusted(value: unknown): string {
   return `<untrusted_content>\n${serialized}\n</untrusted_content>`;
 }
 
+function summarizeToolArgs(args: unknown): string | undefined {
+  const safe = redactSecrets(args);
+  if (!safe || typeof safe !== "object" || Array.isArray(safe)) return undefined;
+  const rec = safe as Record<string, unknown>;
+  for (const key of ["path", "query", "url", "command", "name", "action", "text"]) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      const compact = val.replace(/\s+/g, " ").trim();
+      return compact.length > 48 ? `${compact.slice(0, 45)}...` : compact;
+    }
+  }
+  return undefined;
+}
+
 export type AgentEvent =
   | { type: "turn_started"; sessionId: string; runId: string }
   | {
@@ -28,9 +42,24 @@ export type AgentEvent =
       inputTokens: number;
       outputTokens: number;
     }
-  | { type: "tool_started"; sessionId: string; runId: string; tool: string }
-  | { type: "tool_completed"; sessionId: string; runId: string; tool: string; durationMs: number }
-  | { type: "tool_failed"; sessionId: string; runId: string; tool: string; error: string; durationMs: number }
+  | { type: "tool_started"; sessionId: string; runId: string; tool: string; summary?: string | undefined }
+  | {
+      type: "tool_completed";
+      sessionId: string;
+      runId: string;
+      tool: string;
+      durationMs: number;
+      summary?: string | undefined;
+    }
+  | {
+      type: "tool_failed";
+      sessionId: string;
+      runId: string;
+      tool: string;
+      error: string;
+      durationMs: number;
+      summary?: string | undefined;
+    }
   | { type: "turn_completed"; sessionId: string; runId: string; iterations: number }
   | { type: "turn_failed"; sessionId: string; runId: string; error: string };
 
@@ -315,7 +344,14 @@ export class AgentLoop {
           }
 
           const startedAt = Date.now();
-          this.emit({ type: "tool_started", sessionId, runId, tool: tool.name });
+          const argSummary = summarizeToolArgs(parsed.data);
+          this.emit({
+            type: "tool_started",
+            sessionId,
+            runId,
+            tool: tool.name,
+            ...(argSummary ? { summary: argSummary } : {}),
+          });
           try {
             const result = await executeWithTimeout(
               () =>
@@ -343,6 +379,7 @@ export class AgentLoop {
               runId,
               tool: tool.name,
               durationMs,
+              ...(argSummary ? { summary: argSummary } : {}),
             });
             const resultTainted = Boolean(
               tool.returnUntrustedContent ||
@@ -394,6 +431,7 @@ export class AgentLoop {
               tool: tool.name,
               error: code,
               durationMs,
+              ...(argSummary ? { summary: argSummary } : {}),
             });
             await observe(call.id, { success: false, error: code });
           }

@@ -1,0 +1,11 @@
+src/
+tests/
+assets/
+.env
+.env.*
+.7a/
+.agents/
+workspace/
+*.sqlite*
+*.jsonl
+tsconfig.json

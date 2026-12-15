@@ -161,6 +161,20 @@ export async function runLaunchCommand(
     ).trim();
     if (portRaw) cfg.gateway.port = Number(portRaw);
 
+    const userName = (
+      await rl.question("Your name (stored locally in USER.md, optional): ")
+    ).trim();
+    if (userName) {
+      const currentUserMd = await fs.readFile(ctx.paths.userPath, "utf-8").catch(() => "");
+      if (!currentUserMd || currentUserMd.includes("User Profile")) {
+        await fs.writeFile(
+          ctx.paths.userPath,
+          `# USER\nName: ${userName}\nPreferences: concise, practical answers\n`,
+          { encoding: "utf-8", mode: 0o600 }
+        );
+      }
+    }
+
     await ctx.configService.save(cfg);
 
     const testAnswer = (
@@ -484,31 +498,31 @@ export async function runStatusCommand(
     [
       {
         label: "Gateway",
-        value: `${gatewayOnline ? tui.badge("ONLINE", "green") : tui.badge("OFFLINE", "amber")}  ${tui.cyan(summary.gateway.url)}`,
+        value: `${gatewayOnline ? tui.green("● online") : tui.amber("○ offline")}  ${tui.white(summary.gateway.url)}`,
       },
-      { label: "Primary LLM", value: tui.violet(tui.bold(cfg.agent.model.primary)) },
-      { label: "Fallbacks", value: tui.blue(cfg.agent.model.fallbacks.join(", ") || "(none)") },
-      { label: "Workspace", value: tui.dim(ctx.paths.workspaceDir) },
+      { label: "Primary LLM", value: tui.white(cfg.agent.model.primary) },
+      { label: "Fallbacks", value: tui.gray(cfg.agent.model.fallbacks.join(", ") || "(none)") },
+      { label: "Workspace", value: tui.gray(ctx.paths.workspaceDir) },
       { label: "Memories", value: `${tui.green(String(facts.length))} facts in MEMORY.md` },
-      { label: "Sessions", value: `${tui.blue(String(sessionCount))} transcript files` },
+      { label: "Sessions", value: `${tui.white(String(sessionCount))} transcript files` },
       {
         label: "Budget Cap",
         value:
           cfg.budget.monthlyBudgetInr !== null
-            ? tui.peach(`₹${cfg.budget.monthlyBudgetInr.toFixed(2)}/mo`)
-            : tui.green("unlimited"),
+            ? tui.white(`₹${cfg.budget.monthlyBudgetInr.toFixed(2)}/mo`)
+            : tui.gray("unlimited"),
       },
       {
         label: "Security",
-        value: `${cfg.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard")}${cfg.security.dryRun ? tui.red(" (dry-run)") : ""} · ${tui.blue(String(cfg.security.allowedPaths.length))} dirs`,
+        value: `${cfg.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard")}${cfg.security.dryRun ? tui.red(" (dry-run)") : ""} · ${tui.white(String(cfg.security.allowedPaths.length))} dirs`,
       },
       {
         label: "Today",
-        value: `${tui.cyan(String(stats.agentTurns))} turns, ${tui.violet(String(stats.totalTokens))} tokens (${tui.peach(`₹${stats.estimatedCostInr.toFixed(2)}`)})`,
+        value: `${tui.white(String(stats.agentTurns))} turns · ${tui.white(String(stats.totalTokens))} tokens · ${tui.green(`₹${stats.estimatedCostInr.toFixed(2)}`)}`,
       },
     ],
     "Run `7a chat` to connect or `7a gateway start` if offline",
-    gatewayOnline ? "cyan" : "amber"
+    gatewayOnline ? "zinc" : "amber"
   );
 }
 

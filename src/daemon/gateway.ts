@@ -69,6 +69,8 @@ export class GatewayServer {
             sessionId: event.sessionId,
             tool: event.tool,
             status,
+            ...(event.summary ? { summary: event.summary } : {}),
+            ...("durationMs" in event ? { durationMs: event.durationMs } : {}),
           });
         }
       }) ?? null;

@@ -8,9 +8,12 @@ import {
   BottomPromptTui,
   formatMarkdownTerminal,
   isInteractiveTty,
+  renderAssistantHeader,
   renderBox,
-  renderHeroTitle,
-  renderReplyBlock,
+  renderPermissionBox,
+  renderTopTelemetryBar,
+  renderToolStep,
+  renderUserTurn,
   Spinner,
   tui,
 } from "../cli/tui.js";
@@ -30,6 +33,7 @@ export class CliChannel implements ChannelAdapter {
   private sessionId: string;
   private pendingConfirmationId: string | null = null;
   private waitingForTurn = false;
+  private turnHeaderPrinted = false;
   private readonly spinner = new Spinner(output);
 
   constructor(private readonly options: CliChannelOptions) {
@@ -47,35 +51,23 @@ export class CliChannel implements ChannelAdapter {
         if (frame.type === "auth_ok") resolve();
         else reject(new Error(`Authentication failed: ${JSON.stringify(frame)}`));
       });
-      ws.once("error", reject);
+      ws.once("error", (err: NodeJS.ErrnoException) => {
+        if (err.code === "ECONNREFUSED") {
+          reject(
+            new Error(
+              `Could not connect to 7A Gateway at ${this.options.wsUrl}.\nFirst time? Run \`7a launch\`, then start the daemon in another terminal with \`7a gateway start\`.`
+            )
+          );
+          return;
+        }
+        reject(err);
+      });
     });
     return ws;
   }
 
-  private buildBannerText(): string {
-    const rows = [
-      { label: "Status", value: `${tui.badge("CONNECTED", "green")}  ${tui.cyan(this.options.wsUrl)}` },
-      { label: "Session", value: tui.amber(this.sessionId) },
-      ...(this.options.model
-        ? [{ label: "Model", value: tui.violet(tui.bold(this.options.model)) }]
-        : []),
-    ];
-    return [
-      "",
-      renderHeroTitle("Interactive Terminal · Pinned Input Dock"),
-      "",
-      renderBox(
-        "7A Interactive Chat",
-        rows,
-        "Commands: /help · /status · /tools · /history · /session <id> · /clear · /stop · /exit",
-        "cyan"
-      ),
-      "",
-    ].join("\n");
-  }
-
   private userPromptText(): string {
-    return `${tui.badge("YOU", "blue")} ${tui.blue("›")} `;
+    return `${tui.bold(tui.white(">"))} `;
   }
 
   private emitFeed(text: string): void {
@@ -90,6 +82,29 @@ export class CliChannel implements ChannelAdapter {
     if (!this.rl) return;
     this.rl.setPrompt(this.userPromptText());
     this.rl.prompt(true);
+  }
+
+  private printHelpCard(): void {
+    this.emitFeed(
+      [
+        "",
+        renderBox(
+          "7A Commands & Shortcuts",
+          [
+            `${tui.cyan("/help".padEnd(16))} Show commands (^G)`,
+            `${tui.cyan("/status".padEnd(16))} Show session & gateway settings (^S)`,
+            `${tui.cyan("/tools".padEnd(16))} List registered tools on gateway`,
+            `${tui.cyan("/history".padEnd(16))} Show recent messages in session`,
+            `${tui.cyan("/session <id>".padEnd(16))} Switch conversation session`,
+            `${tui.cyan("/clear".padEnd(16))} Clear conversation thread (^L)`,
+            `${tui.cyan("/stop".padEnd(16))} Abort active turn via KillSwitch (^C)`,
+            `${tui.cyan("/exit".padEnd(16))} Disconnect CLI`,
+          ],
+          "Shortcuts: ^C KillSwitch · ^K Commands · Tab Complete · ^G Help · ^S Status"
+        ),
+        "",
+      ].join("\n")
+    );
   }
 
   /**
@@ -148,6 +163,13 @@ export class CliChannel implements ChannelAdapter {
         }
       };
 
+      const ensureTurnHeader = () => {
+        if (!this.turnHeaderPrinted) {
+          this.turnHeaderPrinted = true;
+          this.emitFeed(`\n${renderAssistantHeader("local agent")}`);
+        }
+      };
+
       const handleSubmittedLine = (rawLine: string) => {
         const line = rawLine.trim();
 
@@ -159,7 +181,7 @@ export class CliChannel implements ChannelAdapter {
           this.dock?.setConfirmationMode(false);
           if (!this.dock) this.rl?.setPrompt(this.userPromptText());
           this.emitFeed(
-            `  ${approved ? tui.green("✓ Approved") : tui.red("✗ Denied")} ${tui.gray("confirmation")}`
+            `${tui.hairline("│")}   ${approved ? tui.green("✓ Approved") : tui.red("✗ Denied")}`
           );
           if (this.waitingForTurn) {
             setBusy(true, approved ? "Executing approved tool..." : "Cancelling action...");
@@ -178,34 +200,14 @@ export class CliChannel implements ChannelAdapter {
         }
 
         if (line === "/help") {
-          this.emitFeed(
-            [
-              "",
-              renderBox(
-                "Slash Commands",
-                [
-                  `${tui.cyan("/help".padEnd(16))} Show this command reference`,
-                  `${tui.cyan("/status".padEnd(16))} Show active session and gateway status`,
-                  `${tui.cyan("/tools".padEnd(16))} List tools registered on the gateway`,
-                  `${tui.cyan("/history".padEnd(16))} Show recent messages in this session`,
-                  `${tui.cyan("/session <id>".padEnd(16))} Switch conversation session`,
-                  `${tui.cyan("/clear".padEnd(16))} Clear chat feed (or Ctrl+L)`,
-                  `${tui.cyan("/stop".padEnd(16))} Abort active agent turn (or Ctrl+C)`,
-                  `${tui.cyan("/exit".padEnd(16))} Disconnect from 7A chat`,
-                ],
-                undefined,
-                "blue"
-              ),
-              "",
-            ].join("\n")
-          );
+          this.printHelpCard();
           if (!this.waitingForTurn && !this.dock) this.showFallbackPrompt();
           return;
         }
 
         if (line === "/status") {
           this.emitFeed(
-            `\n${tui.bold("Session:")} ${tui.amber(this.sessionId)}  ${tui.gray("│")}  ${tui.bold("Gateway:")} ${tui.cyan(this.options.wsUrl)}  ${tui.gray("│")}  ${tui.bold("State:")} ${this.waitingForTurn ? tui.violet("working") : tui.green("ready")}\n`
+            `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}\n`
           );
           if (!this.waitingForTurn && !this.dock) this.showFallbackPrompt();
           return;
@@ -214,10 +216,8 @@ export class CliChannel implements ChannelAdapter {
         if (line === "/clear") {
           if (this.dock) {
             this.dock.clearFeed();
-            this.dock.printFeed(this.buildBannerText());
           } else {
             output.write("\x1b[2J\x1b[H");
-            console.log(this.buildBannerText());
             if (!this.waitingForTurn) this.showFallbackPrompt();
           }
           return;
@@ -226,11 +226,11 @@ export class CliChannel implements ChannelAdapter {
         if (line.startsWith("/session")) {
           const nextId = line.slice("/session".length).trim();
           if (!nextId) {
-            this.emitFeed(tui.amber("\nUsage: /session <sessionId>\n"));
+            this.emitFeed(`\n${tui.amber("Usage: /session <sessionId>")}\n`);
           } else {
             this.sessionId = nextId;
             this.dock?.setStatus({ sessionId: this.sessionId });
-            this.emitFeed(tui.green(`\n✓ Switched session to '${this.sessionId}'.\n`));
+            this.emitFeed(`\n${tui.green("✓")} Switched session to ${tui.white(this.sessionId)}\n`);
           }
           if (!this.waitingForTurn && !this.dock) this.showFallbackPrompt();
           return;
@@ -241,7 +241,7 @@ export class CliChannel implements ChannelAdapter {
           if (this.waitingForTurn) {
             setBusy(true, "Stopping turn...");
           } else {
-            this.emitFeed(tui.amber("\n■ KillSwitch signal sent.\n"));
+            this.emitFeed(`\n${tui.amber("■ KillSwitch signal sent.")}\n`);
             if (!this.dock) this.showFallbackPrompt();
           }
           return;
@@ -259,10 +259,10 @@ export class CliChannel implements ChannelAdapter {
           return;
         }
 
-        if (this.dock) {
-          this.dock.printFeed(`\n${tui.badge("YOU", "blue")}  ${line}`);
-        }
+        this.emitFeed(`\n${renderUserTurn(line, "just now")}`);
         this.waitingForTurn = true;
+        this.turnHeaderPrinted = false;
+        ensureTurnHeader();
         setBusy(true, "Thinking...");
         this.ws?.send(
           JSON.stringify({
@@ -276,7 +276,7 @@ export class CliChannel implements ChannelAdapter {
       this.ws!.on("close", () => {
         setBusy(false);
         if (!finished) {
-          this.emitFeed(tui.dim("\nDisconnected from 7A Gateway."));
+          this.emitFeed(tui.gray("\nDisconnected from 7A Gateway."));
           void this.stop().then(finish);
         }
       });
@@ -295,16 +295,18 @@ export class CliChannel implements ChannelAdapter {
         }
 
         if (frame.type === "tool_event") {
+          ensureTurnHeader();
           if (frame.status === "started") {
-            setBusy(true, `Running ${frame.tool}...`);
+            const detail = frame.summary ? `${frame.tool} ${frame.summary}` : frame.tool;
+            setBusy(true, `Running ${detail}...`);
           } else if (frame.status === "completed") {
             if (!this.dock) this.spinner.pause();
-            this.emitFeed(`  ${tui.green("✓")} ${tui.peach(frame.tool)} ${tui.gray("done")}`);
+            this.emitFeed(renderToolStep("completed", frame.tool, frame.summary, frame.durationMs));
             if (this.dock) this.dock.setBusy(true, "Synthesizing response...");
             else this.spinner.resume("Synthesizing response...");
           } else {
             if (!this.dock) this.spinner.pause();
-            this.emitFeed(`  ${tui.red("✗")} ${tui.red(`${frame.tool} failed`)}`);
+            this.emitFeed(renderToolStep("failed", frame.tool, frame.summary, frame.durationMs));
             if (this.dock) this.dock.setBusy(true, "Recovering...");
             else this.spinner.resume("Recovering...");
           }
@@ -314,29 +316,11 @@ export class CliChannel implements ChannelAdapter {
         if (frame.type === "confirmation_request") {
           this.pendingConfirmationId = frame.confirmationId;
           if (!this.dock) this.spinner.pause();
-          this.emitFeed(
-            [
-              "",
-              renderBox(
-                "Confirmation Required",
-                [
-                  {
-                    label: "Tool",
-                    value: `${tui.badge("CONFIRM", "amber")}  ${tui.violet(tui.bold(frame.tool))}`,
-                  },
-                  { label: "Args", value: tui.cyan(JSON.stringify(frame.args)) },
-                  { label: "Expires", value: tui.dim(frame.expiresAt) },
-                ],
-                "Type 'yes' (y) to approve or 'no' (n) to cancel",
-                "amber"
-              ),
-              "",
-            ].join("\n")
-          );
+          this.emitFeed(`\n${renderPermissionBox(frame.tool, frame.args)}`);
           if (this.dock) {
             this.dock.setConfirmationMode(true);
           } else {
-            this.rl?.setPrompt(`${tui.badge("APPROVE?", "amber")} ${tui.amber("[y/N] ›")} `);
+            this.rl?.setPrompt(`${tui.amber("y/N >")} `);
             this.rl?.prompt(true);
           }
           return;
@@ -347,13 +331,14 @@ export class CliChannel implements ChannelAdapter {
           this.pendingConfirmationId = null;
           this.dock?.setConfirmationMode(false);
           setBusy(false);
-          this.emitFeed(
-            [
-              "",
-              renderReplyBlock("7A", formatMarkdownTerminal(frame.text), this.options.model, "green"),
-              "",
-            ].join("\n")
-          );
+          ensureTurnHeader();
+          const bar = tui.hairline("│");
+          const formattedBody = formatMarkdownTerminal(frame.text)
+            .split(/\r?\n/)
+            .map((l) => `${bar} ${l}`)
+            .join("\n");
+          this.emitFeed(`${bar}\n${formattedBody}\n`);
+          this.turnHeaderPrinted = false;
           if (!this.dock) this.showFallbackPrompt();
           return;
         }
@@ -367,9 +352,9 @@ export class CliChannel implements ChannelAdapter {
                 : t.permission === "MEDIUM"
                   ? tui.amber(t.permission.padEnd(6))
                   : tui.green(t.permission.padEnd(6));
-            return `${tui.cyan(t.name.padEnd(16))} [${permTone}] ${tui.dim(t.description)}`;
+            return `${tui.white(t.name.padEnd(16))} ${tui.gray("[")}${permTone}${tui.gray("]")} ${tui.gray(t.description)}`;
           });
-          this.emitFeed(["", renderBox("Available Tools", lines, undefined, "violet"), ""].join("\n"));
+          this.emitFeed(["", renderBox(`Available Tools (${frame.tools.length})`, lines), ""].join("\n"));
           if (!this.dock) this.showFallbackPrompt();
           return;
         }
@@ -377,21 +362,19 @@ export class CliChannel implements ChannelAdapter {
         if (frame.type === "history_result") {
           setBusy(false);
           if (frame.messages.length === 0) {
-            this.emitFeed(tui.dim(`\nNo messages recorded in session '${frame.sessionId}'.\n`));
+            this.emitFeed(tui.gray(`\nNo messages recorded in session '${frame.sessionId}'.\n`));
           } else {
             const rows = frame.messages.map((m) => {
               const badge =
                 m.role === "user"
-                  ? tui.badge("YOU", "blue")
+                  ? tui.white("● USER")
                   : m.role === "assistant"
-                    ? tui.badge("7A ", "green")
-                    : tui.gray(m.role.slice(0, 3));
-              const preview = m.content.replace(/\s+/g, " ").slice(0, 96);
-              return `${badge}  ${preview}`;
+                    ? tui.green("◆ 7A  ")
+                    : tui.gray(`· ${m.role.slice(0, 4)}`);
+              const preview = m.content.replace(/\s+/g, " ").slice(0, 88);
+              return `${badge}  ${tui.gray(preview)}`;
             });
-            this.emitFeed(
-              ["", renderBox(`Recent History (${frame.sessionId})`, rows, undefined, "blue"), ""].join("\n")
-            );
+            this.emitFeed(["", renderBox(`Session History (${frame.sessionId})`, rows), ""].join("\n"));
           }
           if (!this.dock) this.showFallbackPrompt();
           return;
@@ -400,6 +383,7 @@ export class CliChannel implements ChannelAdapter {
         if (frame.type === "error") {
           this.waitingForTurn = false;
           this.pendingConfirmationId = null;
+          this.turnHeaderPrinted = false;
           this.dock?.setConfirmationMode(false);
           setBusy(false);
           this.emitFeed(`\n${tui.red(`✗ [${frame.code}]`)} ${frame.message}\n`);
@@ -415,9 +399,13 @@ export class CliChannel implements ChannelAdapter {
           model: this.options.model,
           wsUrl: this.options.wsUrl,
           onSubmit: handleSubmittedLine,
-          onClear: () => {
-            this.dock?.clearFeed();
-            this.dock?.printFeed(this.buildBannerText());
+          onClear: () => this.dock?.clearFeed(),
+          onPalette: () => this.printHelpCard(),
+          onHelp: () => this.printHelpCard(),
+          onSettings: () => {
+            this.emitFeed(
+              `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}\n`
+            );
           },
           onInterrupt: () => {
             if (this.waitingForTurn && this.ws?.readyState === WebSocket.OPEN) {
@@ -433,12 +421,23 @@ export class CliChannel implements ChannelAdapter {
           },
         });
         this.dock.mount();
-        this.dock.printFeed(this.buildBannerText());
+        this.emitFeed(
+          tui.gray("  Connected to 7A gateway. Ask anything or press ^K for commands.")
+        );
         return;
       }
 
       // Non-TTY / piped fallback
-      console.log(this.buildBannerText());
+      const host = this.options.wsUrl.replace(/^wss?:\/\//, "").replace(/:\d+$/, "");
+      console.log(
+        renderTopTelemetryBar({
+          hostLabel: host,
+          online: true,
+          model: this.options.model,
+          sessionLabel: this.sessionId,
+        })
+      );
+      console.log(tui.hairline("─".repeat(80)));
       this.rl = readline.createInterface({ input, output });
       this.rl.on("SIGINT", () => {
         if (this.waitingForTurn && this.ws?.readyState === WebSocket.OPEN) {

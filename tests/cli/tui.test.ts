@@ -1,60 +1,91 @@
 import { describe, expect, it } from "vitest";
 import {
+  autocompleteSlashCommand,
   computeInputViewport,
   formatGatewayLogLine,
+  renderAssistantHeader,
   renderBox,
-  renderHeroTitle,
+  renderPermissionBox,
   renderReplyBlock,
+  renderToolStep,
+  renderTopTelemetryBar,
+  renderUserTurn,
   stripAnsi,
+  wrapAnsiLine,
 } from "../../src/cli/tui.js";
 
-describe("7A Terminal UI Helpers", () => {
-  it("renderBox renders aligned rounded Unicode box cards with footer divider", () => {
+describe("7A Minimal Architectural Terminal UI", () => {
+  it("renderBox renders sharp hairline box cards with footer divider", () => {
     const box = renderBox(
-      "7A Gateway Daemon",
+      "7A Daemon — local gateway",
       [
-        { label: "Status", value: "● ONLINE  ws://127.0.0.1:7171" },
-        { label: "Primary LLM", value: "gemini/gemini-2.5-flash" },
+        { label: "Gateway", value: "● online  ws://127.0.0.1:7171" },
+        { label: "Model", value: "gemini/gemini-2.5-flash" },
       ],
-      "Press Ctrl+C to stop"
+      "^C Shutdown   7a chat"
     );
 
     const plain = stripAnsi(box);
     const lines = plain.split("\n");
-    expect(lines[0]?.startsWith("╭─ 7A Gateway Daemon")).toBe(true);
+    expect(lines[0]?.startsWith("┌─ 7A Daemon — local gateway")).toBe(true);
     expect(lines.some((l) => l.startsWith("├──"))).toBe(true);
-    expect(lines[lines.length - 1]?.startsWith("╰──")).toBe(true);
+    expect(lines[lines.length - 1]?.startsWith("└──")).toBe(true);
     expect(plain).toContain("ws://127.0.0.1:7171");
-    expect(plain).toContain("Press Ctrl+C to stop");
-    // All box lines share the same outer width
+    expect(plain).toContain("^C Shutdown");
     const widths = new Set(lines.map((l) => l.length));
     expect(widths.size).toBe(1);
   });
 
-  it("renderReplyBlock frames multi-line answers cleanly without right-edge clipping", () => {
-    const block = stripAnsi(renderReplyBlock("7A", "Line 1\nLine 2", "gemini/gemini-2.5-flash"));
-    expect(block).toContain("╭─");
-    expect(block).toContain("7A");
-    expect(block).toContain("gemini/gemini-2.5-flash");
+  it("renders top telemetry bar, thread turns, tool steps, and permission prompt box", () => {
+    const top = stripAnsi(
+      renderTopTelemetryBar({
+        hostLabel: "127.0.0.1",
+        online: true,
+        model: "gemini/gemini-2.5-flash",
+        sessionLabel: "session",
+        elapsedMs: 258_000,
+        cols: 100,
+      })
+    );
+    expect(top).toContain("7A v0.1.0");
+    expect(top).toContain("gateway 127.0.0.1 ●");
+    expect(top).toContain("gemini-2.5-flash");
+    expect(top).toContain("session 00:04:18");
+    expect(top).not.toContain("CPU");
+    expect(top).not.toContain("RAM");
+    expect(top).not.toContain("budget");
+
+    const wrapped = wrapAnsiLine("abcdefghij1234567890", 10);
+    expect(wrapped).toEqual(["abcdefghij", "1234567890"]);
+
+    const userTurn = stripAnsi(renderUserTurn("Check agent-loop.ts"));
+    expect(userTurn).toContain("│ ● USER — just now");
+    expect(userTurn).toContain("│ Check agent-loop.ts");
+
+    expect(stripAnsi(renderAssistantHeader())).toBe("│ ◆ 7A — local agent");
+    expect(stripAnsi(renderToolStep("completed", "read_file", "src/index.ts", 14))).toBe(
+      "│   ✓ read_file src/index.ts · 14ms"
+    );
+
+    const permBox = stripAnsi(renderPermissionBox("run_command", { command: "npm test" }));
+    expect(permBox).toContain("┌─ Permission Required");
+    expect(permBox).toContain("⚠ PermissionService: Allow run_command 'npm test'? [y/N]");
+    expect(permBox).toContain("└──");
+  });
+
+  it("renderReplyBlock, viewport slicing, and Tab slash autocomplete work cleanly", () => {
+    const block = stripAnsi(renderReplyBlock("7A", "Line 1\nLine 2", "local agent"));
+    expect(block).toContain("│ ◆ 7A — local agent");
     expect(block).toContain("│ Line 1");
     expect(block).toContain("│ Line 2");
-    expect(block).toContain("╰─");
-  });
-
-  it("supports different card accent themes and diff helpers cleanly", () => {
-    const amberCard = stripAnsi(renderBox("Confirm", ["Check"], undefined, "amber"));
-    expect(amberCard).toContain("╭─ Confirm");
-    expect(amberCard).toContain("│ Check");
-  });
-
-  it("renders hero banner and slices long bottom input viewports cleanly", () => {
-    const hero = stripAnsi(renderHeroTitle("Gateway Console"));
-    expect(hero).toContain("Local-First Autonomous Agent");
-    expect(hero).toContain("Gateway Console");
 
     const vp = computeInputViewport("0123456789abcdefghij", 19, 10);
     expect(vp.text.length).toBe(10);
     expect(vp.cursorColOffset).toBe(9);
+
+    expect(autocompleteSlashCommand("/to")).toBe("/tools");
+    expect(autocompleteSlashCommand("/hi")).toBe("/history");
+    expect(autocompleteSlashCommand("/s")).toBeNull();
   });
 
   it("formatGatewayLogLine formats live agent and gateway events cleanly", () => {
@@ -75,6 +106,6 @@ describe("7A Terminal UI Helpers", () => {
           },
         }) ?? ""
       )
-    ).toContain("get_system_info (4ms)");
+    ).toContain("get_system_info · 4ms");
   });
 });

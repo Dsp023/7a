@@ -52,6 +52,8 @@ export type ServerFrame =
     sessionId:string;
     tool:string;
     status:"started"|"completed" | "failed";
+    summary?: string;
+    durationMs?: number;
 }
 | {
     type: "confirmation_request";

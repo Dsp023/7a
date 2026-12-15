@@ -13,7 +13,13 @@ import { get_system_info } from "./tools/builtins/get-system-info.tool.js";
 import { createCronTool } from "./tools/builtins/cron.tool.js";
 import { AgentLoop } from "./agent/agent-loop.js";
 import { GatewayServer } from "./daemon/gateway.js";
-import { formatClock, formatGatewayLogLine, renderBox, renderHeroTitle, tui } from "./cli/tui.js";
+import {
+  formatClock,
+  formatGatewayLogLine,
+  renderBox,
+  renderTopTelemetryBar,
+  tui,
+} from "./cli/tui.js";
 import { CliChannel } from "./channels/cli.channel.js";
 import { TelegramChannel } from "./channels/telegram.channel.js";
 import { MemoryFileService } from "./workspace/memory-file.js";
@@ -344,10 +350,10 @@ async function main(): Promise<void> {
     ]);
 
     const dashboardRows = [
-      { label: "Status", value: `${tui.badge("ONLINE", "green")}  ${tui.cyan(tui.bold(`ws://${addr.host}:${addr.port}`))}` },
-      { label: "Primary LLM", value: tui.violet(tui.bold(config.agent.model.primary)) },
+      { label: "Gateway", value: `${tui.green("● online")}  ${tui.white(`ws://${addr.host}:${addr.port}`)}` },
+      { label: "Model", value: tui.white(config.agent.model.primary) },
       ...(config.agent.model.fallbacks.length > 0
-        ? [{ label: "Fallbacks", value: tui.blue(config.agent.model.fallbacks.join(" -> ")) }]
+        ? [{ label: "Fallbacks", value: tui.gray(config.agent.model.fallbacks.join(" -> ")) }]
         : []),
       {
         label: "Telegram",
@@ -355,32 +361,41 @@ async function main(): Promise<void> {
       },
       {
         label: "Security",
-        value: `${tui.amber(config.security.permissionMode)}${config.security.dryRun ? tui.red(" (dry-run)") : ""}`,
+        value: `${config.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard")}${config.security.dryRun ? tui.red(" (dry-run)") : ""}`,
       },
       {
-        label: "Budget Cap",
+        label: "Budget",
         value:
           config.budget.monthlyBudgetInr !== null
-            ? tui.peach(`₹${config.budget.monthlyBudgetInr.toFixed(2)}/mo`)
-            : tui.green("unlimited"),
+            ? tui.white(`₹${config.budget.monthlyBudgetInr.toFixed(2)}/mo`)
+            : tui.gray("unlimited"),
       },
       {
         label: "Capabilities",
-        value: `${tui.violet(String(registry.list().length))} tools · ${tui.cyan(String(skillsList.length))} skills · ${tui.amber(String(cronJobs.length))} cron · ${tui.blue(String(existingAllowedRoots.length))} dirs`,
+        value: `${tui.green(String(registry.list().length))} tools · ${tui.white(String(skillsList.length))} skills · ${tui.white(String(cronJobs.length))} cron · ${tui.white(String(existingAllowedRoots.length))} dirs`,
       },
-      { label: "Workspace", value: tui.dim(paths.workspaceDir) },
-      { label: "Config", value: tui.dim(cliCtx.configPath) },
+      { label: "Workspace", value: tui.gray(paths.workspaceDir) },
     ];
 
-    console.log();
-    console.log(renderHeroTitle("Gateway Daemon Console · Live Telemetry"));
+    const cols = Math.max(60, process.stdout.columns ?? 100);
     console.log();
     console.log(
+      renderTopTelemetryBar({
+        hostLabel: `${addr.host}:${addr.port}`,
+        online: true,
+        model: config.agent.model.primary,
+        sessionLabel: "uptime",
+        elapsedMs: 0,
+        cols,
+      })
+    );
+    console.log(tui.hairline("─".repeat(cols)));
+    console.log(
       renderBox(
-        "7A Gateway Daemon",
+        "7A Daemon — local gateway",
         dashboardRows,
-        "Shortcuts: Ctrl+C shut down cleanly · Start chat with: 7a chat",
-        "cyan"
+        "^C Shutdown   7a chat   7a status   7a logs",
+        "zinc"
       )
     );
     console.log();

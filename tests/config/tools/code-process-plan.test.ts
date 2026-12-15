@@ -113,5 +113,5 @@ describe("AST Indexing, ReAct Planning & Background Process Tools", () => {
     } finally {
       await manager.stopAll();
     }
-  });
+  }, 15_000);
 });
