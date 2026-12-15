@@ -17,6 +17,12 @@ import { createSingleProvider } from "../llm/provider.factory.js";
 import { MemoryFileService } from "../workspace/memory-file.js";
 import { SqliteIndexService } from "../workspace/sqlite-index.js";
 import { LaneQueue } from "../queue/lane-queue.js";
+import { AuditLogService } from "../workspace/audit-log.js";
+import { TranscriptService } from "../workspace/transcript.js";
+import { StatsService } from "../workspace/stats.js";
+import { SkillLockService } from "../skills/skill-lock.js";
+import { parseSkillMarkdown } from "../skills/skill-loader.js";
+import { CronService } from "../daemon/cron.js";
 
 const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   gemini: "gemini-2.5-flash",
@@ -84,7 +90,7 @@ export async function migrateLegacyEnvIfNeeded(
   return ctx.configService.save(cfg);
 }
 
-export async function runOnboardCommand(
+export async function runLaunchCommand(
   ctx: CliRuntimeContext,
   args: string[]
 ): Promise<string> {
@@ -96,7 +102,7 @@ export async function runOnboardCommand(
 
   const rl = readline.createInterface({ input, output });
   try {
-    console.log("\n🛠️  7A Interactive Onboarding Wizard (OpenClaw / Hermes Style)\n");
+    console.log("\n🚀 7A Launch Setup Wizard\n");
     const cfg = await ctx.configService.load();
 
     console.log("Available providers: gemini, anthropic (Claude), openai (GPT), openrouter, groq, ollama (local), mock");
@@ -161,7 +167,7 @@ export async function runOnboardCommand(
       try {
         const llm = await createSingleProvider(cfg.agent.model.primary, cfg, ctx.credentials);
         const res = await llm.generateResponse({
-          messages: [{ sessionId: "onboard", role: "user", content: "Reply with '7A ready' only." }],
+          messages: [{ sessionId: "launch", role: "user", content: "Reply with '7A ready' only." }],
         });
         console.log(`✅ Live test passed (${cfg.agent.model.primary}): ${res.content ?? "OK"}`);
       } catch (err: unknown) {
@@ -266,7 +272,7 @@ export async function runModelsCommand(
     const apiKey = await ctx.credentials.getApiKey(parsed.provider);
     const keyWarning =
       parsed.provider !== "mock" && parsed.provider !== "ollama" && !apiKey
-        ? `\n⚠️  No API key found for '${parsed.provider}'. Run \`7a onboard\` or set ${parsed.provider.toUpperCase()}_API_KEY.`
+        ? `\n⚠️  No API key found for '${parsed.provider}'. Run \`7a launch\` or set ${parsed.provider.toUpperCase()}_API_KEY.`
         : "";
     return `✅ Primary model set to ${cfg.agent.model.primary}${keyWarning}`;
   }
@@ -382,7 +388,7 @@ export async function runDoctorCommand(
       checks.push(`✅ Model ${ref}: API key configured`);
     } else {
       healthy = false;
-      checks.push(`❌ Model ${ref}: missing API key (run \`7a onboard\`)`);
+      checks.push(`❌ Model ${ref}: missing API key (run \`7a launch\`)`);
     }
   }
 
@@ -400,4 +406,250 @@ export async function runDoctorCommand(
   }
 
   return { healthy, report: checks.join("\n") };
+}
+
+export async function runStatusCommand(
+  ctx: CliRuntimeContext,
+  args: string[],
+  fetchFn: typeof fetch = fetch
+): Promise<string> {
+  const cfg = await ctx.configService.load();
+  let gatewayOnline = false;
+
+  try {
+    const res = await fetchFn(`http://${cfg.gateway.host}:${cfg.gateway.port}/health`, {
+      signal: AbortSignal.timeout(1_200),
+    });
+    gatewayOnline = res.ok;
+  } catch {
+    gatewayOnline = false;
+  }
+
+  const memoryFile = new MemoryFileService(ctx.paths, new LaneQueue());
+  const facts = await memoryFile.listFacts();
+  const stats = await new StatsService(ctx.paths.auditLogPath, ctx.paths.usageLogPath).compute();
+
+  let sessionCount = 0;
+  try {
+    const files = await fs.readdir(ctx.paths.sessionsDir);
+    sessionCount = files.filter((f) => f.endsWith(".jsonl")).length;
+  } catch {
+    sessionCount = 0;
+  }
+
+  const summary = {
+    gateway: {
+      status: gatewayOnline ? "online" : "offline",
+      url: `ws://${cfg.gateway.host}:${cfg.gateway.port}`,
+    },
+    model: cfg.agent.model,
+    workspace: ctx.paths.workspaceDir,
+    memories: facts.length,
+    sessions: sessionCount,
+    today: stats,
+  };
+
+  if (args.includes("--json")) {
+    return JSON.stringify(summary, null, 2);
+  }
+
+  return [
+    "7A System Status",
+    "---------------------------------",
+    `Gateway:     ${gatewayOnline ? "🟢 online" : "⚪ offline"} (${summary.gateway.url})`,
+    `Primary LLM: ${cfg.agent.model.primary}`,
+    `Fallbacks:   ${cfg.agent.model.fallbacks.join(", ") || "(none)"}`,
+    `Workspace:   ${ctx.paths.workspaceDir}`,
+    `Memories:    ${facts.length} facts in MEMORY.md`,
+    `Sessions:    ${sessionCount} transcript files`,
+    `Today:       ${stats.agentTurns} turns, ${stats.totalTokens} tokens (₹${stats.estimatedCostInr.toFixed(2)})`,
+  ].join("\n");
+}
+
+export async function runSessionsCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const sub = args[0] ?? "list";
+
+  if (sub === "show") {
+    const sessionId = args[1];
+    if (!sessionId) {
+      throw new AppError("Usage: 7a sessions show <sessionId>", 400, "VALIDATION_ERROR");
+    }
+    const transcript = new TranscriptService(ctx.paths.sessionsDir);
+    const msgs = await transcript.read(sessionId);
+    if (msgs.length === 0) return `No messages found for session '${sessionId}'.`;
+    return msgs
+      .slice(-20)
+      .map((m, idx) => `[${idx + 1}] (${m.role}/${m.trust ?? "trusted"}): ${m.content.slice(0, 160)}`)
+      .join("\n");
+  }
+
+  let files: string[] = [];
+  try {
+    files = (await fs.readdir(ctx.paths.sessionsDir)).filter((f) => f.endsWith(".jsonl"));
+  } catch {
+    files = [];
+  }
+
+  if (files.length === 0) return "No sessions recorded yet.";
+
+  const transcript = new TranscriptService(ctx.paths.sessionsDir);
+  const rows: string[] = ["Sessions", "---------------------------------"];
+  for (const file of files) {
+    const id = file.replace(/\.jsonl$/, "");
+    const msgs = await transcript.read(id);
+    const stat = await fs.stat(path.join(ctx.paths.sessionsDir, file));
+    rows.push(`  - ${id.padEnd(20)} ${String(msgs.length).padStart(4)} msgs   updated ${stat.mtime.toISOString().slice(0, 19)}`);
+  }
+  return rows.join("\n");
+}
+
+export async function runMemoryCliCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const sub = args[0] ?? "status";
+  const memoryFile = new MemoryFileService(ctx.paths, new LaneQueue());
+  const sqlite = new SqliteIndexService(ctx.paths.sqliteIndexPath);
+
+  try {
+    if (sub === "index") {
+      const facts = await memoryFile.listFacts();
+      sqlite.rebuildFromFacts(facts);
+      return `✅ Rebuilt index.sqlite with ${facts.length} facts from MEMORY.md.`;
+    }
+
+    if (sub === "search") {
+      const query = args.slice(1).join(" ").trim();
+      if (!query) throw new AppError("Usage: 7a memory search <query>", 400, "VALIDATION_ERROR");
+      const hits = sqlite.search(query, 5);
+      if (hits.length === 0) return `No memory hits for '${query}'.`;
+      return hits
+        .map((h, i) => `${i + 1}. [${h.ref}] (imp=${h.importance}, score=${h.score.toFixed(2)}) ${h.text}`)
+        .join("\n");
+    }
+
+    const [facts, pending] = await Promise.all([memoryFile.listFacts(), memoryFile.listPending()]);
+    return [
+      "7A Memory Status",
+      "---------------------------------",
+      `MEMORY.md facts:         ${facts.length}`,
+      `MEMORY.pending.md queue: ${pending.length}`,
+      `SQLite index path:       ${ctx.paths.sqliteIndexPath}`,
+    ].join("\n");
+  } finally {
+    sqlite.close();
+  }
+}
+
+export async function runSkillsCliCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const sub = args[0] ?? "list";
+  const lockService = new SkillLockService(ctx.paths.skillsLockPath);
+
+  if (sub === "approve") {
+    const name = args[1];
+    if (!name) throw new AppError("Usage: 7a skills approve <skill-name>", 400, "VALIDATION_ERROR");
+    const skillPath = path.join(ctx.paths.skillsDir, path.basename(name), "SKILL.md");
+    const raw = await fs.readFile(skillPath, "utf-8");
+    const hash = await lockService.approve(name, raw);
+    return `✅ Approved skill '${name}' (sha256: ${hash.slice(0, 12)}...) in skills.lock`;
+  }
+
+  if (sub === "info") {
+    const name = args[1];
+    if (!name) throw new AppError("Usage: 7a skills info <skill-name>", 400, "VALIDATION_ERROR");
+    const skillPath = path.join(ctx.paths.skillsDir, path.basename(name), "SKILL.md");
+    const raw = await fs.readFile(skillPath, "utf-8");
+    const parsed = parseSkillMarkdown(raw, name);
+    const verified = await lockService.verify(name, raw);
+    return [
+      `Skill:        ${parsed.name}`,
+      `Description:  ${parsed.description}`,
+      `Lock Status:  ${verified ? "✅ verified" : "⚠️ unapproved/modified"}`,
+      `AllowedTools: ${parsed.allowedTools?.join(", ") ?? "(inherit)"}`,
+    ].join("\n");
+  }
+
+  let entries: import("node:fs").Dirent[] = [];
+  try {
+    entries = await fs.readdir(ctx.paths.skillsDir, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+
+  const dirs = entries.filter((e) => e.isDirectory());
+  if (dirs.length === 0) return `No skills installed in ${ctx.paths.skillsDir}`;
+
+  const lines = ["Installed Skills", "---------------------------------"];
+  for (const dir of dirs) {
+    try {
+      const raw = await fs.readFile(path.join(ctx.paths.skillsDir, dir.name, "SKILL.md"), "utf-8");
+      const parsed = parseSkillMarkdown(raw, dir.name);
+      const verified = await lockService.verify(dir.name, raw);
+      const tag = verified ? "✅ verified  " : "⚠️ unapproved";
+      lines.push(`  - ${dir.name.padEnd(18)} [${tag}] ${parsed.description}`);
+    } catch {
+      lines.push(`  - ${dir.name.padEnd(18)} [❌ missing SKILL.md]`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export async function runCronCliCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const sub = args[0] ?? "list";
+  const schedulesPath = path.join(ctx.paths.workspaceDir, "schedules.json");
+  const cron = new CronService(schedulesPath);
+
+  if (sub === "add") {
+    const [name, schedule, ...promptParts] = args.slice(1);
+    const prompt = promptParts.join(" ").trim();
+    if (!name || !schedule || !prompt) {
+      throw new AppError(
+        'Usage: 7a cron add <name> "<schedule>" "<prompt>" (e.g. "@every 30m" or "0 9 * * *")',
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const job = await cron.add({ name, schedule, prompt });
+    return `✅ Scheduled job '${job.name}' (${job.id}) [${job.schedule}]`;
+  }
+
+  if (sub === "remove" || sub === "rm") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron remove <id|name>", 400, "VALIDATION_ERROR");
+    const removed = await cron.remove(idOrName);
+    return removed ? `✅ Removed cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
+  }
+
+  const jobs = await cron.list();
+  if (jobs.length === 0) return "No scheduled cron jobs configured.";
+  return jobs
+    .map(
+      (j) =>
+        `  - ${j.id} (${j.name}) [${j.schedule}] runs=${j.runCount} last=${j.lastStatus ?? "never"}`
+    )
+    .join("\n");
+}
+
+export async function runLogsCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const tailIdx = args.indexOf("--tail");
+  const limit = tailIdx !== -1 && args[tailIdx + 1] ? Number(args[tailIdx + 1]) || 20 : 20;
+  const audit = new AuditLogService(ctx.paths.auditLogPath);
+  const entries = await audit.readRecent(limit);
+
+  if (entries.length === 0) return "No audit logs recorded yet.";
+  return entries
+    .map((e) => `${e.ts ?? ""} [${e.event}]${e.tool ? ` tool=${e.tool}` : ""}${e.error ? ` err=${e.error}` : ""}`)
+    .join("\n");
 }

@@ -8,12 +8,22 @@ import {
   createCliContext,
   migrateLegacyEnvIfNeeded,
   runConfigCommand,
+  runCronCliCommand,
   runDoctorCommand,
+  runLaunchCommand,
+  runLogsCommand,
+  runMemoryCliCommand,
   runModelsCommand,
-  runOnboardCommand,
+  runSessionsCommand,
+  runSkillsCliCommand,
+  runStatusCommand,
 } from "../../src/cli/commands.js";
+import { AuditLogService } from "../../src/workspace/audit-log.js";
+import { MemoryFileService } from "../../src/workspace/memory-file.js";
+import { LaneQueue } from "../../src/queue/lane-queue.js";
+import { TranscriptService } from "../../src/workspace/transcript.js";
 
-describe("OpenClaw / Hermes Terminal CLI Commands", () => {
+describe("7A Terminal CLI Commands (7a launch suite)", () => {
   let tmpDir: string;
   let ctx: CliRuntimeContext;
 
@@ -27,14 +37,14 @@ describe("OpenClaw / Hermes Terminal CLI Commands", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("onboard --baseline initializes ~/.7a/7a.json cleanly", async () => {
-    const out = await runOnboardCommand(ctx, ["--baseline"]);
+  it("launch --baseline initializes ~/.7a/7a.json cleanly", async () => {
+    const out = await runLaunchCommand(ctx, ["--baseline"]);
     expect(out).toContain("Baseline 7A config written");
     expect(await ctx.configService.exists()).toBe(true);
   });
 
   it("models set / list and config set / get manage multi-provider settings cleanly", async () => {
-    await runOnboardCommand(ctx, ["--baseline"]);
+    await runLaunchCommand(ctx, ["--baseline"]);
 
     const setRes = await runModelsCommand(ctx, ["set", "anthropic/claude-3-7-sonnet-latest"]);
     expect(setRes).toContain("Primary model set to anthropic/claude-3-7-sonnet-latest");
@@ -63,6 +73,44 @@ describe("OpenClaw / Hermes Terminal CLI Commands", () => {
     const missingKeyDoc = await runDoctorCommand(ctx);
     expect(missingKeyDoc.healthy).toBe(false);
     expect(missingKeyDoc.report).toContain("missing API key");
+  });
+
+  it("supports status, sessions, memory, skills approve/info, cron, and logs commands", async () => {
+    await runLaunchCommand(ctx, ["--baseline"]);
+
+    const mem = new MemoryFileService(ctx.paths, new LaneQueue());
+    await mem.addFact({ text: "User prefers TypeScript CLI", category: "preference", importance: 8 });
+    expect(await runMemoryCliCommand(ctx, ["index"])).toContain("Rebuilt index.sqlite with 1 facts");
+    expect(await runMemoryCliCommand(ctx, ["search", "TypeScript"])).toContain("User prefers TypeScript CLI");
+
+    const transcript = new TranscriptService(ctx.paths.sessionsDir);
+    await transcript.append("s_cli", { sessionId: "s_cli", role: "user", content: "Hello 7A" });
+    expect(await runSessionsCommand(ctx, ["list"])).toContain("s_cli");
+    expect(await runSessionsCommand(ctx, ["show", "s_cli"])).toContain("Hello 7A");
+
+    const skillDir = path.join(ctx.paths.skillsDir, "daily-brief");
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: daily-brief\ndescription: Prepare morning summary\n---\nSummarize tasks.\n",
+      "utf-8"
+    );
+    expect(await runSkillsCliCommand(ctx, ["list"])).toContain("unapproved");
+    expect(await runSkillsCliCommand(ctx, ["approve", "daily-brief"])).toContain("Approved skill");
+    expect(await runSkillsCliCommand(ctx, ["info", "daily-brief"])).toContain("verified");
+
+    expect(
+      await runCronCliCommand(ctx, ["add", "morning", "@every 30m", "Check", "schedule"])
+    ).toContain("Scheduled job 'morning'");
+    expect(await runCronCliCommand(ctx, ["list"])).toContain("@every 30m");
+
+    const audit = new AuditLogService(ctx.paths.auditLogPath);
+    await audit.append({ event: "agent_started", sessionId: "s_cli" });
+    expect(await runLogsCommand(ctx, ["--tail", "5"])).toContain("agent_started");
+
+    const statusJson = JSON.parse(await runStatusCommand(ctx, ["--json"]));
+    expect(statusJson.memories).toBe(1);
+    expect(statusJson.sessions).toBe(1);
   });
 
   it("migrates legacy .env values into 7a.json and credentials.json on first run", async () => {

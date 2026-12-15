@@ -22,32 +22,60 @@ export class CliChannel implements ChannelAdapter {
     this.sessionId = options.sessionId ?? "s_default";
   }
 
-  async start(): Promise<void> {
-    this.ws = new WebSocket(this.options.wsUrl);
-
+  private async connectAndAuth(): Promise<WebSocket> {
+    const ws = new WebSocket(this.options.wsUrl);
     await new Promise<void>((resolve, reject) => {
-      this.ws!.once("open", () => {
-        this.ws!.send(JSON.stringify({ type: "auth", token: this.options.authToken }));
+      ws.once("open", () => {
+        ws.send(JSON.stringify({ type: "auth", token: this.options.authToken }));
       });
-
-      this.ws!.once("message", (raw) => {
+      ws.once("message", (raw) => {
         const frame = JSON.parse(raw.toString("utf-8")) as ServerFrame;
-        if (frame.type === "auth_ok") {
-          resolve();
-        } else {
-          reject(new Error(`Authentication failed: ${JSON.stringify(frame)}`));
-        }
+        if (frame.type === "auth_ok") resolve();
+        else reject(new Error(`Authentication failed: ${JSON.stringify(frame)}`));
       });
-
-      this.ws!.once("error", reject);
+      ws.once("error", reject);
     });
+    return ws;
+  }
+
+  /**
+   * Runs a single one-shot query: `7a chat -q "What time is it?"`
+   */
+  async runOneShot(text: string): Promise<string> {
+    this.ws = await this.connectAndAuth();
+
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        this.ws!.on("message", (raw) => {
+          const frame = JSON.parse(raw.toString("utf-8")) as ServerFrame;
+          if (frame.type === "assistant_final") {
+            resolve(frame.text);
+          } else if (frame.type === "error") {
+            reject(new Error(`[${frame.code}] ${frame.message}`));
+          }
+        });
+
+        this.ws!.send(
+          JSON.stringify({
+            type: "message",
+            sessionId: this.sessionId,
+            text,
+          })
+        );
+      });
+    } finally {
+      await this.stop();
+    }
+  }
+
+  async start(): Promise<void> {
+    this.ws = await this.connectAndAuth();
 
     console.log(`\n✅ Connected to 7A Gateway (session: ${this.sessionId})`);
-    console.log("Type a message, '/stop' to halt, or '/exit' to quit.\n");
+    console.log("Commands: '/help', '/status', '/stop', '/exit'\n");
 
     this.rl = readline.createInterface({ input, output });
 
-    // Listen for server responses asynchronously
     this.ws.on("message", (raw) => {
       const frame = JSON.parse(raw.toString("utf-8")) as ServerFrame;
       if (frame.type === "assistant_final") {
@@ -62,7 +90,6 @@ export class CliChannel implements ChannelAdapter {
       }
     });
 
-    // Interactive prompt loop
     while (true) {
       const line = (await this.rl.question("You > ")).trim();
       if (!line) continue;
@@ -76,6 +103,18 @@ export class CliChannel implements ChannelAdapter {
       }
 
       if (line === "/exit" || line === "/quit") break;
+
+      if (line === "/help") {
+        console.log(
+          "\nSlash Commands:\n  /help    Show commands\n  /status  Show active session\n  /stop    Trigger immediate kill switch\n  /exit    Disconnect CLI\n"
+        );
+        continue;
+      }
+
+      if (line === "/status") {
+        console.log(`\nSession: ${this.sessionId} | Gateway: ${this.options.wsUrl}\n`);
+        continue;
+      }
 
       if (line === "/stop") {
         this.ws.send(JSON.stringify({ type: "stop", sessionId: this.sessionId }));

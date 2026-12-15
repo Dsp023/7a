@@ -1,6 +1,6 @@
 # 7A — Local-First Personal AI Agent
 
-**7A** is an autonomous, local-first personal AI agent daemon engineered from scratch in **Node.js** and **strict TypeScript**. Inspired by a childhood Redmi 7A smartphone—and designed with **OpenClaw** and **Hermes Agent** terminal ergonomics—it treats LLMs as replaceable brains while enforcing deterministic security, memory integrity, and concurrency in application code:
+**7A** is an autonomous, local-first personal AI agent daemon engineered from scratch in **Node.js** and **strict TypeScript**. Inspired by a childhood Redmi 7A smartphone, it treats LLMs as replaceable brains while enforcing deterministic security, memory integrity, and concurrency in application code:
 
 > *The LLM decides what should happen. The application decides what is actually allowed to happen.*
 
@@ -9,7 +9,7 @@
 ## System Architecture
 
 ```text
-                CLI (7a chat) · Future Web / Telegram Adapters
+                CLI (7a chat) · Cron Scheduler · Future Web / TG
                                    │
                                    ▼
                 ┌─────────────────────────────────────┐
@@ -46,7 +46,7 @@ Workspace Memory          Multi-Provider LLM           Tools & Skills
 
 ## Terminal-First Setup & Multi-Provider Config (`~/.7a/7a.json`)
 
-Instead of relying purely on editing `.env`, 7A separates persistent runtime configuration (`~/.7a/7a.json`, mode `0600`) from isolated provider credentials (`~/.7a/credentials.json`, mode `0600`):
+7A separates persistent runtime configuration (`~/.7a/7a.json`, mode `0600`) from isolated provider credentials (`~/.7a/credentials.json`, mode `0600`), and supports isolated profiles via `--profile <name>` (`-p <name>`):
 
 ```powershell
 npm install
@@ -54,12 +54,12 @@ npm run build
 npm link           # Exposes the global `7a` command in your terminal!
 ```
 
-### Interactive Setup & Management Commands
+### CLI Commands
 
-- **Interactive Onboarding Wizard:**
+- **Launch Interactive Setup Wizard:**
   ```powershell
-  7a onboard                  # Choose Claude/GPT/Gemini/OpenRouter/Groq/Ollama + test live
-  7a onboard --baseline       # Non-interactive default config creation
+  7a launch                   # Choose Claude/GPT/Gemini/OpenRouter/Groq/Ollama + test live
+  7a launch --baseline        # Non-interactive default config creation
   ```
 - **Switch Models & Configure Fallback Chains (`provider/model`):**
   ```powershell
@@ -67,36 +67,29 @@ npm link           # Exposes the global `7a` command in your terminal!
   7a models set anthropic/claude-3-7-sonnet-latest
   7a models fallbacks openai/gpt-4o ollama/llama3.2
   ```
-- **Section & Dot-Path Config Editing:**
+- **Configure Sections & Dot-Paths:**
   ```powershell
   7a configure --section model
   7a config set gateway.port 7171
   7a config get
   ```
-- **System Diagnostics:**
+- **Gateway, Chat & One-Shot Queries:**
   ```powershell
-  7a doctor                   # Verifies config, token, API keys, Ollama, & SQLite FTS5
+  7a gateway start            # Start 127.0.0.1 WebSocket gateway + cron scheduler
+  7a gateway status           # Check gateway connectivity & active model
+  7a chat                     # Interactive chat (supports /help, /status, /stop, /exit)
+  7a chat -q "What time is it?"   # Run a single one-shot query and exit
   ```
-
----
-
-## Running 7A Locally
-
-- **Start the Gateway Daemon (Terminal 1):**
+- **Memory, Skills, Sessions, Cron, Logs & Diagnostics:**
   ```powershell
-  7a daemon
-  ```
-- **Connect the Interactive CLI Chat (Terminal 2):**
-  ```powershell
-  7a chat
-  ```
-- **Rebuild SQLite Search Index from `MEMORY.md`:**
-  ```powershell
-  7a index rebuild
-  ```
-- **View Token & Activity Metrics (`usage.jsonl` + `audit.jsonl`):**
-  ```powershell
-  7a stats
+  7a status [--json]          # System health, gateway status, memories & today's spend
+  7a doctor                   # Verify config, token, API keys, Ollama, & SQLite FTS5
+  7a memory status | search "<q>" | index
+  7a skills list | info <name> | approve <name>
+  7a sessions list | show <id>
+  7a cron list | add <name> "@every 30m" "<prompt>" | remove <id>
+  7a logs [--tail 20]
+  7a stats [YYYY-MM-DD|all]
   ```
 
 ---

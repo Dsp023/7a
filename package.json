@@ -10,14 +10,18 @@
  "scripts": {
   "build": "tsc",
   "start": "node dist/index.js",
-  "onboard": "node dist/index.js onboard",
+  "launch": "node dist/index.js launch",
   "configure": "node dist/index.js configure",
   "models": "node dist/index.js models",
   "doctor": "node dist/index.js doctor",
-  "daemon": "node dist/index.js daemon",
+  "status": "node dist/index.js status",
+  "sessions": "node dist/index.js sessions",
+  "cron": "node dist/index.js cron",
+  "logs": "node dist/index.js logs",
+  "daemon": "node dist/index.js gateway start",
   "chat": "node dist/index.js chat",
   "stats": "node dist/index.js stats",
-  "rebuild": "node dist/index.js index rebuild",
+  "rebuild": "node dist/index.js memory index",
   "test": "vitest run"
  },
  "dependencies": {

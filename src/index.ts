@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { env } from "./config/env.js";
 import { bootstrapWorkspace } from "./bootstrap.js";
 import { LaneQueue } from "./queue/lane-queue.js";
@@ -29,48 +31,81 @@ import { createSessionsSpawnTool } from "./tools/skills/sessions-spawn.tool.js";
 import { StatsService } from "./workspace/stats.js";
 import { parseModelRef } from "./config/config.service.js";
 import { createConfiguredLLMProvider } from "./llm/provider.factory.js";
+import { CronService } from "./daemon/cron.js";
 import {
   createCliContext,
   migrateLegacyEnvIfNeeded,
   runConfigCommand,
   runConfigureCommand,
+  runCronCliCommand,
   runDoctorCommand,
+  runLaunchCommand,
+  runLogsCommand,
+  runMemoryCliCommand,
   runModelsCommand,
-  runOnboardCommand,
+  runSessionsCommand,
+  runSkillsCliCommand,
+  runStatusCommand,
 } from "./cli/commands.js";
+
+function extractGlobalFlags(argv: string[]): { profile?: string; rest: string[] } {
+  const rest: string[] = [];
+  let profile: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if ((arg === "--profile" || arg === "-p") && argv[i + 1]) {
+      profile = argv[i + 1]!.replace(/[^a-zA-Z0-9_-]/g, "");
+      i += 1;
+      continue;
+    }
+    rest.push(arg);
+  }
+
+  return profile ? { profile, rest } : { rest };
+}
 
 function printUsage(): void {
   console.log(
     [
       "7A — Local-First Personal AI Agent CLI",
       "",
-      "Setup & Configuration (OpenClaw / Hermes style):",
-      "  7a onboard [--baseline]                Interactive setup wizard",
+      "Setup & Configuration:",
+      "  7a launch [--baseline]                 Interactive setup wizard",
       "  7a configure [--section <name>]        Configure model, gateway, budget, or security",
       "  7a config get | set <path> <value>     Inspect or update ~/.7a/7a.json",
       "  7a models list | set <provider/model>  Manage Claude, GPT, Gemini, OpenRouter, Groq, Ollama",
       "  7a doctor                              Verify config, keys, Ollama, and SQLite health",
       "",
-      "Runtime & Observability:",
-      "  7a daemon                              Start the 127.0.0.1 WebSocket gateway",
-      "  7a chat                                Connect interactive CLI chat client",
-      "  7a index rebuild                       Rebuild index.sqlite from MEMORY.md",
+      "Gateway, Chat & Diagnostics:",
+      "  7a gateway [start|status]              Start or check the 127.0.0.1 WebSocket gateway",
+      "  7a chat [-q \"<query>\"] [-s <session>]  Interactive chat or one-shot query",
+      "  7a status [--json]                     Overview of gateway, models, memory, and spend",
+      "  7a sessions [list|show <id>]           Inspect conversation transcripts",
+      "  7a memory [status|search <q>|index]    Query or rebuild MEMORY.md + index.sqlite",
+      "  7a skills [list|info|approve <name>]   Inspect or SHA-256 pin workspace skills",
+      "  7a cron [list|add|remove]              Manage scheduled autonomous agent prompts",
+      "  7a logs [--tail <n>]                   Inspect recent redacted audit.jsonl entries",
       "  7a stats [YYYY-MM-DD|all]              Show turns, tools, tokens, and INR spend",
+      "",
+      "Global Flag: --profile <name> (-p <name>) isolates state to ~/.7a-<name>",
     ].join("\n")
   );
 }
 
 async function main(): Promise<void> {
-  const command = process.argv[2];
-  const args = process.argv.slice(3);
+  const { profile, rest } = extractGlobalFlags(process.argv.slice(2));
+  const command = rest[0];
+  const args = rest.slice(1);
 
-  const paths = await bootstrapWorkspace();
+  const customRoot = profile ? path.join(os.homedir(), `.7a-${profile}`) : undefined;
+  const paths = await bootstrapWorkspace(customRoot);
   const cliCtx = createCliContext(paths);
   const config = await migrateLegacyEnvIfNeeded(cliCtx, env);
   const authToken = (await fs.readFile(paths.tokenPath, "utf-8")).trim();
 
-  if (command === "onboard" || command === "setup") {
-    console.log(await runOnboardCommand(cliCtx, args));
+  if (command === "launch" || command === "setup") {
+    console.log(await runLaunchCommand(cliCtx, args));
     return;
   }
 
@@ -89,21 +124,45 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "doctor") {
+  if (command === "doctor" || command === "health") {
     const res = await runDoctorCommand(cliCtx);
     console.log(res.report);
     if (!res.healthy) process.exitCode = 1;
     return;
   }
 
+  if (command === "status") {
+    console.log(await runStatusCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "sessions") {
+    console.log(await runSessionsCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "memory") {
+    console.log(await runMemoryCliCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "skills") {
+    console.log(await runSkillsCliCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "cron") {
+    console.log(await runCronCliCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "logs") {
+    console.log(await runLogsCommand(cliCtx, args));
+    return;
+  }
+
   if (command === "index" && args[0] === "rebuild") {
-    const queue = new LaneQueue();
-    const memoryFile = new MemoryFileService(paths, queue);
-    const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
-    const facts = await memoryFile.listFacts();
-    sqliteIndex.rebuildFromFacts(facts);
-    sqliteIndex.close();
-    console.log(`✅ Rebuilt index.sqlite with ${facts.length} facts from MEMORY.md.`);
+    console.log(await runMemoryCliCommand(cliCtx, ["index"]));
     return;
   }
 
@@ -114,7 +173,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "daemon") {
+  if (command === "gateway" && args[0] === "status") {
+    console.log(await runStatusCommand(cliCtx, args.slice(1)));
+    return;
+  }
+
+  if (command === "daemon" || (command === "gateway" && (args[0] === undefined || args[0] === "start"))) {
     const queue = new LaneQueue();
     const transcript = new TranscriptService(paths.sessionsDir);
     const auditlog = new AuditLogService(paths.auditLogPath);
@@ -170,13 +234,18 @@ async function main(): Promise<void> {
     });
     registry.register(createSessionsSpawnTool(subAgentManager));
 
+    const cron = new CronService(path.join(paths.workspaceDir, "schedules.json"), async (job) => {
+      await agent.runTurn(`cron:${job.id}`, job.prompt);
+    });
+    cron.start(30_000);
+
     const gateway = new GatewayServer(
       { host: config.gateway.host, port: config.gateway.port, authToken },
       { agent, killSwitch, confirmation }
     );
 
     const addr = await gateway.start();
-    console.log(`🚀 7A Gateway Daemon listening on ws://${addr.host}:${addr.port}`);
+    console.log(`🚀 7A Gateway listening on ws://${addr.host}:${addr.port}`);
     console.log(`📁 Workspace: ${paths.workspaceDir}`);
     console.log(`⚙️  Config: ${cliCtx.configPath}`);
     console.log(`🧠 Primary Model: ${config.agent.model.primary}`);
@@ -186,6 +255,7 @@ async function main(): Promise<void> {
 
     process.on("SIGINT", async () => {
       console.log("\nShutting down 7A Gateway...");
+      cron.stop();
       confirmation.cancelAll();
       sqliteIndex.close();
       await gateway.stop();
@@ -195,10 +265,22 @@ async function main(): Promise<void> {
   }
 
   if (command === "chat") {
+    const qIdx = args.indexOf("-q");
+    const sIdx = args.indexOf("-s");
+    const sessionId = sIdx !== -1 && args[sIdx + 1] ? args[sIdx + 1] : "s_default";
+
     const cli = new CliChannel({
       wsUrl: `ws://${config.gateway.host}:${config.gateway.port}`,
       authToken,
+      ...(sessionId ? { sessionId } : {}),
     });
+
+    if (qIdx !== -1 && args[qIdx + 1]) {
+      const answer = await cli.runOneShot(args[qIdx + 1]!);
+      console.log(answer);
+      return;
+    }
+
     await cli.start();
     return;
   }

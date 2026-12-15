@@ -27,7 +27,7 @@ export async function createSingleProvider(
     case "gemini": {
       if (!apiKey) {
         throw new AppError(
-          "Gemini API key missing. Run `7a onboard` or set GEMINI_API_KEY.",
+          "Gemini API key missing. Run `7a launch` or set GEMINI_API_KEY.",
           400,
           "VALIDATION_ERROR"
         );
@@ -38,7 +38,7 @@ export async function createSingleProvider(
     case "anthropic": {
       if (!apiKey) {
         throw new AppError(
-          "Anthropic API key missing. Run `7a onboard` or set ANTHROPIC_API_KEY.",
+          "Anthropic API key missing. Run `7a launch` or set ANTHROPIC_API_KEY.",
           400,
           "VALIDATION_ERROR"
         );
@@ -51,7 +51,7 @@ export async function createSingleProvider(
     case "groq": {
       if (!apiKey) {
         throw new AppError(
-          `API key missing for '${provider}'. Run \`7a onboard\` or set ${provider.toUpperCase()}_API_KEY.`,
+          `API key missing for '${provider}'. Run \`7a launch\` or set ${provider.toUpperCase()}_API_KEY.`,
           400,
           "VALIDATION_ERROR"
         );
@@ -113,7 +113,7 @@ export async function createConfiguredLLMProvider(
 
   if (candidates.length === 0) {
     throw new AppError(
-      `No configured LLM provider could be initialized. ${errors[0] ?? "Run `7a onboard`."}`,
+      `No configured LLM provider could be initialized. ${errors[0] ?? "Run `7a launch`."}`,
       400,
       "VALIDATION_ERROR"
     );

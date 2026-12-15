@@ -24,7 +24,7 @@ export interface ParsedModelRef {
 }
 
 /**
- * Parses OpenClaw-style "provider/model" references (splitting on the first slash
+ * Parses "provider/model" references (splitting on the first slash
  * so multi-slash IDs like "openrouter/anthropic/claude-3.5-sonnet" stay intact).
  */
 export function parseModelRef(ref: string): ParsedModelRef {
