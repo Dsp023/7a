@@ -1,6 +1,6 @@
 # 7A — Local-First Personal AI Agent
 
-**7A** is an autonomous, local-first personal AI agent daemon engineered from scratch in **Node.js** and **strict TypeScript**. Inspired by a childhood Redmi 7A smartphone, it treats the LLM as a replaceable brain while enforcing deterministic security, memory integrity, and concurrency in application code:
+**7A** is an autonomous, local-first personal AI agent daemon engineered from scratch in **Node.js** and **strict TypeScript**. Inspired by a childhood Redmi 7A smartphone—and designed with **OpenClaw** and **Hermes Agent** terminal ergonomics—it treats LLMs as replaceable brains while enforcing deterministic security, memory integrity, and concurrency in application code:
 
 > *The LLM decides what should happen. The application decides what is actually allowed to happen.*
 
@@ -34,50 +34,49 @@
                                   │
        ┌──────────────────────────┼──────────────────────────┐
        ▼                          ▼                          ▼
-Workspace Memory            LLMProvider                Tools & Skills
- • SOUL.md / USER.md        • GeminiAdapter            • ToolRegistry (Zod)
- • MEMORY.md (atomic)       • MockLLMProvider          • SKILL.md + skills.lock
- • MEMORY.pending.md                                   • sessions_spawn (depth=1)
- • sessions/*.jsonl                                    • Windows OS & read_file
+Workspace Memory          Multi-Provider LLM           Tools & Skills
+ • SOUL.md / USER.md      • Claude (Anthropic)         • ToolRegistry (Zod)
+ • MEMORY.md (atomic)     • GPT / OpenRouter / Groq    • SKILL.md + skills.lock
+ • MEMORY.pending.md      • Gemini & Local Ollama      • sessions_spawn (depth=1)
+ • sessions/*.jsonl       • FallbackLLMProvider        • Windows OS & read_file
  • index.sqlite (FTS5+RRF)
 ```
 
 ---
 
-## Key Engineering Features
+## Terminal-First Setup & Multi-Provider Config (`~/.7a/7a.json`)
 
-- **Hardened Loopback Gateway (`127.0.0.1`):** WebSocket daemon secured with `~/.7a/gateway.token` (`0600`), `crypto.timingSafeEqual`, 5-second auth timeout, and HTTP `upgrade` `Origin` verification against Cross-Site WebSocket Hijacking (CSWSH).
-- **Per-Session FIFO `LaneQueue`:** Serializes turns per session and shared writes via `"workspace:memory"` with error isolation and queue-depth backpressure (`429 QUEUE_FULL`).
-- **Provider-Independent `LLMProvider`:** Cleanly swaps between `GeminiAdapter` (REST API with Zod-to-JSON-Schema sanitization and 30s `AbortSignal` timeout) and `MockLLMProvider` for zero-cost deterministic tests.
-- **Markdown Source of Truth + Derived SQLite Index:** Durable facts live in human-readable `MEMORY.md` written atomically (`tmp` → `fh.sync()` → `rename`). `index.sqlite` (`better-sqlite3` FTS5 BM25 + Float32 Vector Reciprocal Rank Fusion) can be wiped and rebuilt anytime via `index rebuild`.
-- **Security Boundaries:** Recursive `redactSecrets()`, `RepeatDetector` (halts at 3 identical calls), `KillSwitch`, `BudgetService` (`usage.jsonl`), 60s deferred WebSocket `ConfirmationService`, `PermissionService` with untrusted-content Memory-Write Guard (`<untrusted_content>` + `MEMORY.pending.md`), zero-shell Windows app/URL launchers, and canonical `path.resolve` traversal guards.
-- **Declarative Skills (`SKILL.md`), Pre-Compaction Flush & Sub-Agents:** SHA-256 hash-pinned skills (`skills.lock`) with demand paging and shrinking `allowedTools`; turn-aligned pre-compaction fact extraction above 70% context capacity; and depth-1, concurrency-capped `sessions_spawn` child sub-agents with taint propagation.
+Instead of relying purely on editing `.env`, 7A separates persistent runtime configuration (`~/.7a/7a.json`, mode `0600`) from isolated provider credentials (`~/.7a/credentials.json`, mode `0600`):
 
----
+```powershell
+npm install
+npm run build
+npm link           # Exposes the global `7a` command in your terminal!
+```
 
-## Setup & Environment
+### Interactive Setup & Management Commands
 
-1. Install dependencies:
-   ```powershell
-   npm install
-   ```
-2. Configure `.env` from `.env.example`:
-   ```env
-   NODE_ENV=development
-   GATEWAY_PORT=7171
-   WORKSPACE_DIR=~/.7a/workspace
-
-   LLM_PROVIDER=gemini
-   LLM_API_KEY=your_gemini_api_key
-   LLM_MODEL=gemini-2.5-flash
-
-   MONTHLY_BUDGET_INR=
-   DRY_RUN=false
-   ```
-3. Build TypeScript:
-   ```powershell
-   npm run build
-   ```
+- **Interactive Onboarding Wizard:**
+  ```powershell
+  7a onboard                  # Choose Claude/GPT/Gemini/OpenRouter/Groq/Ollama + test live
+  7a onboard --baseline       # Non-interactive default config creation
+  ```
+- **Switch Models & Configure Fallback Chains (`provider/model`):**
+  ```powershell
+  7a models list
+  7a models set anthropic/claude-3-7-sonnet-latest
+  7a models fallbacks openai/gpt-4o ollama/llama3.2
+  ```
+- **Section & Dot-Path Config Editing:**
+  ```powershell
+  7a configure --section model
+  7a config set gateway.port 7171
+  7a config get
+  ```
+- **System Diagnostics:**
+  ```powershell
+  7a doctor                   # Verifies config, token, API keys, Ollama, & SQLite FTS5
+  ```
 
 ---
 
@@ -85,26 +84,26 @@ Workspace Memory            LLMProvider                Tools & Skills
 
 - **Start the Gateway Daemon (Terminal 1):**
   ```powershell
-  npm run daemon
+  7a daemon
   ```
 - **Connect the Interactive CLI Chat (Terminal 2):**
   ```powershell
-  npm run chat
+  7a chat
   ```
 - **Rebuild SQLite Search Index from `MEMORY.md`:**
   ```powershell
-  npm run rebuild
+  7a index rebuild
   ```
-- **View Today's Token & Activity Metrics (`usage.jsonl` + `audit.jsonl`):**
+- **View Token & Activity Metrics (`usage.jsonl` + `audit.jsonl`):**
   ```powershell
-  npm run stats
+  7a stats
   ```
 
 ---
 
 ## Running the Automated Test Suite
 
-All unit, integration, and security tests run offline with `MockLLMProvider` and mocked launchers:
+All unit, integration, and security tests run offline with `MockLLMProvider` and mocked HTTP/OS adapters:
 ```powershell
 npm test
 ```

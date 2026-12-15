@@ -8,7 +8,7 @@ const readFileSchema = z.object({
   maxChars: z.number().int().min(1).max(20_000).default(8_000),
 });
 
-const BLOCKED_BASENAMES = new Set(["gateway.token", ".env"]);
+const BLOCKED_BASENAMES = new Set(["gateway.token", ".env", "credentials.json", "7a.json"]);
 
 export function createReadFileTool(allowedRoot: string): Tool {
   const resolvedRoot = path.resolve(allowedRoot);

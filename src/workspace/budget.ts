@@ -16,6 +16,10 @@ export interface UsageEntry {
 const PRICE_PER_MILLION_INR: Record<string, { input: number; output: number }> = {
   "gemini-2.5-flash": { input: 25, output: 100 },
   "gemini-2.5-pro": { input: 110, output: 440 },
+  "claude-3-7-sonnet-latest": { input: 255, output: 1275 },
+  "claude-3-5-haiku-latest": { input: 68, output: 340 },
+  "gpt-4o": { input: 215, output: 860 },
+  "gpt-4o-mini": { input: 13, output: 52 },
   mock: { input: 0, output: 0 },
 };
 

@@ -4,9 +4,16 @@
  "description": "Local-first personal AI agent",
  "type": "module",
  "main": "dist/index.js",
+ "bin": {
+  "7a": "./dist/index.js"
+ },
  "scripts": {
   "build": "tsc",
   "start": "node dist/index.js",
+  "onboard": "node dist/index.js onboard",
+  "configure": "node dist/index.js configure",
+  "models": "node dist/index.js models",
+  "doctor": "node dist/index.js doctor",
   "daemon": "node dist/index.js daemon",
   "chat": "node dist/index.js chat",
   "stats": "node dist/index.js stats",
