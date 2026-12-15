@@ -12,6 +12,35 @@ export interface IndexedSearchResult {
   score: number;
 }
 
+export function serializeEmbedding(vector: number[]): Buffer {
+  const f32 = new Float32Array(vector);
+  return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+}
+
+export function deserializeEmbedding(buf: Buffer): Float32Array {
+  const copy = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  return new Float32Array(copy);
+}
+
+export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < len; i++) {
+    const va = a[i]!;
+    const vb = b[i]!;
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
 export class SqliteIndexService {
   private readonly db: Database.Database;
 
@@ -34,6 +63,7 @@ export class SqliteIndexService {
         importance INTEGER DEFAULT 5,
         content_hash TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        embedding BLOB,
         UNIQUE(source, ref)
       );
 
@@ -58,22 +88,29 @@ export class SqliteIndexService {
         INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
       END;
     `);
+
+    // Migrate existing index.sqlite files that predate the embedding column
+    const cols = this.db.prepare("PRAGMA table_info(chunks)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "embedding")) {
+      this.db.exec("ALTER TABLE chunks ADD COLUMN embedding BLOB");
+    }
   }
 
   private hashText(text: string): string {
     return crypto.createHash('sha256').update(text).digest('hex');
   }
 
-  // Upsert a single memory fact into chunks
-  upsertFact(fact: MemoryFact, source = 'MEMORY.md'): void {
+  // Upsert a single memory fact into chunks (with optional Float32 vector embedding)
+  upsertFact(fact: MemoryFact, source = 'MEMORY.md', embedding?: number[]): void {
     const stmt = this.db.prepare(`
-      INSERT INTO chunks (source, ref, text, importance, content_hash, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO chunks (source, ref, text, importance, content_hash, updated_at, embedding)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source, ref) DO UPDATE SET
         text = excluded.text,
         importance = excluded.importance,
         content_hash = excluded.content_hash,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        embedding = COALESCE(excluded.embedding, chunks.embedding)
     `);
     stmt.run(
       source,
@@ -81,7 +118,8 @@ export class SqliteIndexService {
       fact.text,
       fact.importance,
       this.hashText(fact.text),
-      new Date().toISOString()
+      new Date().toISOString(),
+      embedding ? serializeEmbedding(embedding) : null
     );
   }
 
@@ -130,6 +168,91 @@ export class SqliteIndexService {
     `);
 
     return stmt.all(ftsQuery, limit) as IndexedSearchResult[];
+  }
+
+  /**
+   * Hybrid search combining SQLite FTS5 BM25 ranking and cosine vector similarity
+   * via Reciprocal Rank Fusion (RRF): score = sum(1 / (60 + rank_i)) * importanceBoost.
+   */
+  searchHybrid(
+    query: string,
+    queryEmbedding?: number[],
+    limit = 5
+  ): IndexedSearchResult[] {
+    if (!queryEmbedding || queryEmbedding.length === 0) {
+      return this.search(query, limit);
+    }
+
+    const candidateLimit = Math.max(limit * 4, 20);
+    const ftsResults = this.search(query, candidateLimit);
+
+    const queryVec = new Float32Array(queryEmbedding);
+    const rows = this.db
+      .prepare(
+        "SELECT source, ref, text, importance, embedding FROM chunks WHERE embedding IS NOT NULL"
+      )
+      .all() as Array<{
+      source: string;
+      ref: string;
+      text: string;
+      importance: number;
+      embedding: Buffer;
+    }>;
+
+    const vectorRanked = rows
+      .map((row) => ({
+        source: row.source,
+        ref: row.ref,
+        text: row.text,
+        importance: row.importance,
+        sim: cosineSimilarity(queryVec, deserializeEmbedding(row.embedding)),
+      }))
+      .filter((r) => r.sim > 0)
+      .sort((a, b) => b.sim - a.sim)
+      .slice(0, candidateLimit);
+
+    const rrfScores = new Map<
+      string,
+      { source: string; ref: string; text: string; importance: number; rrf: number }
+    >();
+
+    const K = 60;
+    ftsResults.forEach((item, idx) => {
+      const key = `${item.source}:${item.ref}`;
+      const existing = rrfScores.get(key) ?? {
+        source: item.source,
+        ref: item.ref,
+        text: item.text,
+        importance: item.importance,
+        rrf: 0,
+      };
+      existing.rrf += 1 / (K + idx + 1);
+      rrfScores.set(key, existing);
+    });
+
+    vectorRanked.forEach((item, idx) => {
+      const key = `${item.source}:${item.ref}`;
+      const existing = rrfScores.get(key) ?? {
+        source: item.source,
+        ref: item.ref,
+        text: item.text,
+        importance: item.importance,
+        rrf: 0,
+      };
+      existing.rrf += 1 / (K + idx + 1);
+      rrfScores.set(key, existing);
+    });
+
+    return Array.from(rrfScores.values())
+      .map((item) => ({
+        source: item.source,
+        ref: item.ref,
+        text: item.text,
+        importance: item.importance,
+        score: item.rrf * (1.0 + item.importance / 10.0),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
   }
 
   close(): void {

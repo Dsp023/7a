@@ -7,6 +7,10 @@
  "scripts": {
   "build": "tsc",
   "start": "node dist/index.js",
+  "daemon": "node dist/index.js daemon",
+  "chat": "node dist/index.js chat",
+  "stats": "node dist/index.js stats",
+  "rebuild": "node dist/index.js index rebuild",
   "test": "vitest run"
  },
  "dependencies": {

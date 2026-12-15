@@ -30,6 +30,7 @@ import { createLoadSkillTool } from "./tools/skills/load-skill.tool.js";
 import { CompactionService } from "./agent/compaction.js";
 import { SubAgentManager } from "./agent/subagent.js";
 import { createSessionsSpawnTool } from "./tools/skills/sessions-spawn.tool.js";
+import { StatsService } from "./workspace/stats.js";
 function createProvider(): LLMProvider {
   if (env.LLM_PROVIDER === "gemini") {
     if (!env.LLM_API_KEY) {
@@ -150,7 +151,17 @@ registry.register(createSessionsSpawnTool(subAgentManager));
     return;
   }
 
-  console.log("Usage:\n  node dist/index.js daemon\n  node dist/index.js chat");
+  if (command === "stats") {
+    const dateArg = process.argv[3];
+    const statsService = new StatsService(paths.auditLogPath, paths.usageLogPath);
+    const stats = await statsService.compute(dateArg);
+    console.log(statsService.formatReport(stats));
+    return;
+  }
+
+  console.log(
+    "Usage:\n  node dist/index.js daemon\n  node dist/index.js chat\n  node dist/index.js index rebuild\n  node dist/index.js stats [YYYY-MM-DD|all]"
+  );
 }
 
 main().catch((err) => {
