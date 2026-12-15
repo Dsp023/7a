@@ -1,11 +1,13 @@
 import { MemoryFileService } from "../workspace/memory-file.js";
 import { SqliteIndexService } from "../workspace/sqlite-index.js";
 import { TranscriptMessage } from "../workspace/transcript.js";
+import { SkillLoader } from "../skills/skill-loader.js";
 
 export class ContextBuilder {
   constructor(
     private readonly memoryFile: MemoryFileService,
-    private readonly sqliteIndex: SqliteIndexService
+    private readonly sqliteIndex: SqliteIndexService,
+    private readonly skillLoader?: SkillLoader
   ) {}
 
   async buildMessages(
@@ -13,9 +15,10 @@ export class ContextBuilder {
     userQuery: string,
     history: TranscriptMessage[]
   ): Promise<TranscriptMessage[]> {
-    const [soul, user] = await Promise.all([
+    const [soul, user, skills] = await Promise.all([
       this.memoryFile.loadSoul(2000),
       this.memoryFile.loadUser(2000),
+      this.skillLoader ? this.skillLoader.listIndex() : Promise.resolve([]),
     ]);
 
     const relevant = this.sqliteIndex.search(userQuery, 5);
@@ -33,6 +36,14 @@ export class ContextBuilder {
     if (relevant.length > 0) {
       const bullets = relevant.map((r) => `- ${r.text}`).join("\n");
       sections.push(`\n[RELEVANT MEMORIES]\n${bullets}`);
+    }
+    if (skills.length > 0) {
+      const skillLines = skills
+        .map((s) => `- ${s.name}: ${s.description}`)
+        .join("\n");
+      sections.push(
+        `\n[AVAILABLE SKILLS]\nCall load_skill(name) to inspect full instructions when relevant:\n${skillLines}`
+      );
     }
 
     const systemMessage: TranscriptMessage = {

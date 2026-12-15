@@ -86,6 +86,7 @@ export class AgentLoop {
       });
       const repeatDetector = new RepeatDetector(3);
       let untrustedContentSeen = false;
+      let activeAllowedTools = allowedTools ? new Set(allowedTools) : undefined;
       const observe = async (
         callId: string,
         observation: unknown,
@@ -142,7 +143,7 @@ export class AgentLoop {
 
           response = await this.deps.llm.generateResponse({
             messages: promptMessages,
-            tools: this.deps.registry.toDefinitions(allowedTools),
+            tools: this.deps.registry.toDefinitions(activeAllowedTools),
           });
                 }
         catch (err: unknown) {
@@ -207,7 +208,7 @@ export class AgentLoop {
 
         for (const call of response.calls) {
           const tool = this.deps.registry.get(call.name);
-          if (!tool || (allowedTools && !allowedTools.has(call.name))) {
+          if (!tool || (activeAllowedTools && !activeAllowedTools.has(call.name))) {
             await observe(call.id, { success: false, error: `Unknown or disallowed tool: ${call.name}` });
             continue;
           }
@@ -273,6 +274,27 @@ export class AgentLoop {
             });
             if (tool.returnUntrustedContent) {
               untrustedContentSeen = true;
+            }
+            // Narrow activeAllowedTools when load_skill succeeds (never escalate permissions)
+            if (
+              tool.name === "load_skill" &&
+              result &&
+              typeof result === "object" &&
+              Array.isArray((result as { allowedTools?: unknown }).allowedTools)
+            ) {
+              const skillTools = (result as { allowedTools: string[] }).allowedTools;
+              if (activeAllowedTools) {
+                activeAllowedTools = new Set(
+                  skillTools.filter((name) => activeAllowedTools!.has(name))
+                );
+              } else {
+                const registered = new Set(
+                  this.deps.registry.list().map((t) => t.name)
+                );
+                activeAllowedTools = new Set(
+                  skillTools.filter((name) => registered.has(name))
+                );
+              }
             }
             await observe(call.id, result, Boolean(tool.returnUntrustedContent));
           } catch (err: unknown) {

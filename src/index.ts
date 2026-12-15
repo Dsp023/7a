@@ -24,6 +24,9 @@ import { KillSwitch } from "./security/kill-switch.js";
 import { ConfirmationService } from "./security/confirmation.js";
 import { PermissionService } from "./security/permissions.js";
 import { BudgetService } from "./workspace/budget.js";
+import { SkillLockService } from "./skills/skill-lock.js";
+import { SkillLoader } from "./skills/skill-loader.js";
+import { createLoadSkillTool } from "./tools/skills/load-skill.tool.js";
 function createProvider(): LLMProvider {
   if (env.LLM_PROVIDER === "gemini") {
     if (!env.LLM_API_KEY) {
@@ -69,7 +72,9 @@ const transcript = new TranscriptService(paths.sessionsDir);
 const auditlog = new AuditLogService(paths.auditLogPath);
 const memoryFile = new MemoryFileService(paths, queue);
 const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
-const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex);
+const skillLock = new SkillLockService(paths.skillsLockPath);
+const skillLoader = new SkillLoader(paths.skillsDir, skillLock);
+const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex, skillLoader);
 const killSwitch = new KillSwitch();
 const confirmation = new ConfirmationService({ timeoutMs: 60_000 });
 const permissions = new PermissionService(confirmation, "standard");
@@ -81,6 +86,7 @@ registry.register(get_current_time);
 for (const t of createMemoryTools(memoryFile, sqliteIndex)) registry.register(t);
 for (const t of createWindowsTools()) registry.register(t);
 registry.register(createReadFileTool(paths.workspaceDir));
+registry.register(createLoadSkillTool(skillLoader));
 
 const llm = createProvider();
 const agent = new AgentLoop({
