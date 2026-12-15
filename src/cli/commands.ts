@@ -35,6 +35,26 @@ const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   mock: "mock-v1",
 };
 
+const MODEL_PRESETS_BY_PROVIDER: Record<ProviderId, string[]> = {
+  gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
+  anthropic: ["claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+  openai: ["gpt-4o", "gpt-4o-mini"],
+  openrouter: ["anthropic/claude-3.7-sonnet", "openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+  groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+  ollama: ["llama3.2", "qwen2.5-coder", "mistral"],
+  mock: ["mock-v1"],
+};
+
+const PROVIDER_LABELS: Record<ProviderId, string> = {
+  gemini: "Google Gemini",
+  anthropic: "Anthropic Claude",
+  openai: "OpenAI GPT",
+  openrouter: "OpenRouter (Multi-Model)",
+  groq: "Groq (Ultra-Fast)",
+  ollama: "Ollama (Local / Free)",
+  mock: "Mock (Offline Test)",
+};
+
 export interface CliRuntimeContext {
   paths: WorkspacePaths;
   configService: ConfigService;
@@ -106,27 +126,74 @@ export async function runLaunchCommand(
 
   const rl = readline.createInterface({ input, output });
   try {
-    console.log("\n🚀 7A Launch Setup Wizard\n");
     const cfg = await ctx.configService.load();
-
-    console.log("Available providers: gemini, anthropic (Claude), openai (GPT), openrouter, groq, ollama (local), mock");
     const currentRef = parseModelRef(cfg.agent.model.primary);
+
+    console.log();
+    console.log(
+      renderBox(
+        "7A Launch — Interactive Setup",
+        [
+          { label: "Config", value: tui.gray(ctx.configPath) },
+          { label: "Credentials", value: tui.gray(`${ctx.credentialsPath} (0600)`) },
+          { label: "Workspace", value: tui.gray(ctx.paths.workspaceDir) },
+        ],
+        "Press Enter at any step to accept the [default] shown in brackets."
+      )
+    );
+    console.log();
+
+    const providerListLines = PROVIDER_IDS.map((pid, idx) => {
+      const marker = pid === currentRef.provider ? tui.green("●") : tui.gray("·");
+      return `  ${marker} ${tui.white(`[${idx + 1}]`)} ${tui.white(pid.padEnd(11))} ${tui.gray(PROVIDER_LABELS[pid])}`;
+    });
+    console.log(renderBox("Step 1 · Choose LLM Provider", providerListLines));
+
+    const defaultIdx = PROVIDER_IDS.indexOf(currentRef.provider) + 1;
     const chosenProvRaw = (
-      await rl.question(`Primary provider [${currentRef.provider}]: `)
-    ).trim().toLowerCase();
+      await rl.question(`Provider [1-${PROVIDER_IDS.length} or name, default ${defaultIdx}=${currentRef.provider}]: `)
+    )
+      .trim()
+      .toLowerCase();
 
-    const provider: ProviderId =
-      chosenProvRaw && (PROVIDER_IDS as readonly string[]).includes(chosenProvRaw)
-        ? (chosenProvRaw as ProviderId)
-        : currentRef.provider;
+    let provider: ProviderId = currentRef.provider;
+    if (chosenProvRaw) {
+      const num = Number(chosenProvRaw);
+      if (Number.isInteger(num) && num >= 1 && num <= PROVIDER_IDS.length) {
+        provider = PROVIDER_IDS[num - 1]!;
+      } else if ((PROVIDER_IDS as readonly string[]).includes(chosenProvRaw)) {
+        provider = chosenProvRaw as ProviderId;
+      }
+    }
 
+    const presets = MODEL_PRESETS_BY_PROVIDER[provider];
     const defaultModel =
-      provider === currentRef.provider
+      provider === currentRef.provider && presets.includes(currentRef.model)
         ? currentRef.model
-        : DEFAULT_MODEL_BY_PROVIDER[provider];
+        : presets[0] ?? DEFAULT_MODEL_BY_PROVIDER[provider];
 
-    const modelId =
-      (await rl.question(`Model ID [${defaultModel}]: `)).trim() || defaultModel;
+    console.log();
+    console.log(
+      renderBox(
+        `Step 2 · Choose ${provider} Model`,
+        presets.map(
+          (m, idx) =>
+            `  ${m === defaultModel ? tui.green("●") : tui.gray("·")} ${tui.white(`[${idx + 1}]`)} ${tui.white(m)}`
+        ),
+        "Enter a number [1..N], paste any model ID, or press Enter for default"
+      )
+    );
+
+    const modelRaw = (await rl.question(`Model [${defaultModel}]: `)).trim();
+    let modelId = defaultModel;
+    if (modelRaw) {
+      const num = Number(modelRaw);
+      if (Number.isInteger(num) && num >= 1 && num <= presets.length) {
+        modelId = presets[num - 1]!;
+      } else {
+        modelId = modelRaw;
+      }
+    }
 
     cfg.agent.model.primary = `${provider}/${modelId}`;
     cfg.providers[provider].enabled = true;
@@ -137,7 +204,7 @@ export async function runLaunchCommand(
       if (baseUrl) cfg.providers.ollama.baseUrl = baseUrl;
     } else if (provider !== "mock") {
       const existing = await ctx.credentials.getApiKey(provider);
-      const hint = existing ? "leave blank to keep existing key" : "paste API key";
+      const hint = existing ? `keep existing ${maskSecret(existing)}` : "paste secret key";
       const key = (await rl.question(`${provider.toUpperCase()} API Key (${hint}): `)).trim();
       if (key) {
         await ctx.credentials.setApiKey(provider, key);
@@ -146,23 +213,31 @@ export async function runLaunchCommand(
 
     const fbRaw = (
       await rl.question(
-        `Fallback model ref (optional, e.g. ollama/llama3.2) [${cfg.agent.model.fallbacks[0] ?? "none"}]: `
+        `Fallback model (optional, e.g. ollama/llama3.2) [${cfg.agent.model.fallbacks[0] ?? "none"}]: `
       )
     ).trim();
-    if (fbRaw && fbRaw !== "none") {
+    if (fbRaw === "none") {
+      cfg.agent.model.fallbacks = [];
+    } else if (fbRaw) {
       parseModelRef(fbRaw);
       cfg.agent.model.fallbacks = [fbRaw];
-    } else if (fbRaw === "none") {
-      cfg.agent.model.fallbacks = [];
     }
 
-    const portRaw = (
-      await rl.question(`Gateway port [${cfg.gateway.port}]: `)
-    ).trim();
+    const modeRaw = (
+      await rl.question(
+        `Permission mode ([1] trusted — smooth, [2] standard — strict) [${cfg.security.permissionMode}]: `
+      )
+    )
+      .trim()
+      .toLowerCase();
+    if (modeRaw === "1" || modeRaw === "trusted") cfg.security.permissionMode = "trusted";
+    else if (modeRaw === "2" || modeRaw === "standard") cfg.security.permissionMode = "standard";
+
+    const portRaw = (await rl.question(`Gateway port [${cfg.gateway.port}]: `)).trim();
     if (portRaw) cfg.gateway.port = Number(portRaw);
 
     const userName = (
-      await rl.question("Your name (stored locally in USER.md, optional): ")
+      await rl.question("Your name (saved privately to USER.md, optional): ")
     ).trim();
     if (userName) {
       const currentUserMd = await fs.readFile(ctx.paths.userPath, "utf-8").catch(() => "");
@@ -175,27 +250,65 @@ export async function runLaunchCommand(
       }
     }
 
+    const tgAnswer = (
+      await rl.question(
+        `Configure Telegram phone remote control? (y/N) [${cfg.channels.telegram.enabled ? "enabled" : "off"}]: `
+      )
+    )
+      .trim()
+      .toLowerCase();
+    if (tgAnswer === "y" || tgAnswer === "yes") {
+      const tgToken = (
+        await rl.question("Telegram @BotFather Token (leave blank to keep existing): ")
+      ).trim();
+      if (tgToken) await ctx.credentials.setTelegramToken(tgToken);
+      const tgIdRaw = (
+        await rl.question("Your numeric Telegram User ID (from @userinfobot, optional): ")
+      ).trim();
+      if (tgIdRaw) {
+        const parsedId = Number(tgIdRaw);
+        if (Number.isInteger(parsedId) && parsedId > 0 && !cfg.channels.telegram.allowedUserIds.includes(parsedId)) {
+          cfg.channels.telegram.allowedUserIds.push(parsedId);
+        }
+      }
+      cfg.channels.telegram.enabled = true;
+    }
+
     await ctx.configService.save(cfg);
 
     const testAnswer = (
-      await rl.question("Run a live test completion now? (y/N): ")
-    ).trim().toLowerCase();
+      await rl.question("Run a live test completion now? (Y/n): ")
+    )
+      .trim()
+      .toLowerCase();
 
-    if (testAnswer === "y" || testAnswer === "yes") {
+    if (testAnswer === "" || testAnswer === "y" || testAnswer === "yes") {
       try {
         const llm = await createSingleProvider(cfg.agent.model.primary, cfg, ctx.credentials);
         const res = await llm.generateResponse({
           messages: [{ sessionId: "launch", role: "user", content: "Reply with '7A ready' only." }],
         });
-        console.log(`✅ Live test passed (${cfg.agent.model.primary}): ${res.content ?? "OK"}`);
+        console.log(`${tui.green("✓")} Live test passed (${cfg.agent.model.primary}): ${res.content ?? "OK"}`);
       } catch (err: unknown) {
         console.warn(
-          `⚠️ Live test failed: ${err instanceof Error ? err.message : String(err)}`
+          `${tui.amber("⚠")} Live test warning: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
 
-    return `\n✅ Saved configuration to ${ctx.configPath} and secrets to ${ctx.credentialsPath}`;
+    console.log();
+    return renderBox(
+      "7A Ready",
+      [
+        { label: "Primary LLM", value: tui.white(cfg.agent.model.primary) },
+        { label: "Fallbacks", value: cfg.agent.model.fallbacks.join(", ") || tui.gray("(none)") },
+        { label: "Permissions", value: cfg.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard") },
+        { label: "Telegram", value: cfg.channels.telegram.enabled ? tui.green("● enabled") : tui.gray("disabled") },
+        { label: "Config File", value: tui.gray(ctx.configPath) },
+      ],
+      "Next: run `7a gateway start` in Terminal 1, then `7a chat` in Terminal 2",
+      "green"
+    );
   } finally {
     rl.close();
   }
@@ -206,15 +319,30 @@ export async function runConfigureCommand(
   args: string[]
 ): Promise<string> {
   const sectionIdx = args.indexOf("--section");
-  let section = sectionIdx !== -1 ? args[sectionIdx + 1] : undefined;
+  let section = sectionIdx !== -1 ? args[sectionIdx + 1]?.toLowerCase() : undefined;
 
   const rl = readline.createInterface({ input, output });
   try {
     const cfg = await ctx.configService.load();
+    const sections = ["model", "gateway", "budget", "security", "telegram"] as const;
 
     if (!section) {
-      console.log("\nSections: model, gateway, budget, security");
-      section = (await rl.question("Which section do you want to configure? ")).trim().toLowerCase();
+      console.log();
+      console.log(
+        renderBox("7A Configure — Select Section", [
+          `  ${tui.white("[1]")} model      ${tui.gray("Primary LLM & fallbacks")}`,
+          `  ${tui.white("[2]")} gateway    ${tui.gray("Local WebSocket host/port")}`,
+          `  ${tui.white("[3]")} budget     ${tui.gray("Monthly INR spend cap")}`,
+          `  ${tui.white("[4]")} security   ${tui.gray("trusted/standard mode, dry-run & allowed folders")}`,
+          `  ${tui.white("[5]")} telegram   ${tui.gray("Remote phone bot enable/disable & allowlist")}`,
+        ])
+      );
+      const rawChoice = (await rl.question("Section [1-5 or name]: ")).trim().toLowerCase();
+      const num = Number(rawChoice);
+      section =
+        Number.isInteger(num) && num >= 1 && num <= sections.length
+          ? sections[num - 1]!
+          : rawChoice;
     }
 
     if (section === "model") {
@@ -250,15 +378,13 @@ export async function runConfigureCommand(
       else if (cap) cfg.budget.monthlyBudgetInr = Number(cap);
     } else if (section === "security") {
       const mode = (
-        await rl.question(`Permission mode (standard/trusted) [${cfg.security.permissionMode}]: `)
+        await rl.question(`Permission mode (trusted/standard) [${cfg.security.permissionMode}]: `)
       ).trim();
       if (mode === "standard" || mode === "trusted") cfg.security.permissionMode = mode;
       const dry = (await rl.question(`Dry run (true/false) [${cfg.security.dryRun}]: `)).trim();
       if (dry === "true" || dry === "false") cfg.security.dryRun = dry === "true";
       const extraPaths = (
-        await rl.question(
-          `Allowed local paths (comma-separated, Enter to keep current): `
-        )
+        await rl.question("Allowed local paths (comma-separated, Enter to keep current): ")
       ).trim();
       if (extraPaths) {
         cfg.security.allowedPaths = extraPaths
@@ -266,9 +392,29 @@ export async function runConfigureCommand(
           .map((s) => s.trim())
           .filter(Boolean);
       }
+    } else if (section === "telegram") {
+      const enabled = (
+        await rl.question(`Enable Telegram channel (true/false) [${cfg.channels.telegram.enabled}]: `)
+      ).trim();
+      if (enabled === "true" || enabled === "false") {
+        cfg.channels.telegram.enabled = enabled === "true";
+      }
+      const tgToken = (
+        await rl.question("Bot Token (leave blank to keep existing): ")
+      ).trim();
+      if (tgToken) await ctx.credentials.setTelegramToken(tgToken);
+      const tgId = (
+        await rl.question("Add allowed numeric User ID (optional): ")
+      ).trim();
+      if (tgId) {
+        const parsedId = Number(tgId);
+        if (Number.isInteger(parsedId) && parsedId > 0 && !cfg.channels.telegram.allowedUserIds.includes(parsedId)) {
+          cfg.channels.telegram.allowedUserIds.push(parsedId);
+        }
+      }
     } else {
       throw new AppError(
-        `Unknown section '${section}'. Choose: model, gateway, budget, security.`,
+        `Unknown section '${section}'. Choose: model, gateway, budget, security, telegram.`,
         400,
         "VALIDATION_ERROR"
       );
@@ -323,21 +469,25 @@ export async function runModelsCommand(
 
   // Default: "list"
   const statuses = await ctx.credentials.listMaskedStatus();
-  const lines = [
-    `Primary model:   ${cfg.agent.model.primary}`,
-    `Fallbacks:       ${cfg.agent.model.fallbacks.join(", ") || "(none)"}`,
+  const rows: string[] = [
+    `Primary model:   ${tui.white(cfg.agent.model.primary)}`,
+    `Fallbacks:       ${tui.gray(cfg.agent.model.fallbacks.join(", ") || "(none)")}`,
     "",
-    "Providers & Credentials:",
   ];
 
   for (const s of statuses) {
-    const enabledTag = cfg.providers[s.provider]?.enabled ? "enabled " : "disabled";
+    const enabled = cfg.providers[s.provider]?.enabled;
+    const dot = enabled ? tui.green("● enabled ") : tui.gray("○ disabled");
     const preset = DEFAULT_MODEL_BY_PROVIDER[s.provider];
-    lines.push(
-      `  - ${s.provider.padEnd(11)} [${enabledTag}] key: ${s.masked.padEnd(16)} (${s.source})  e.g. ${s.provider}/${preset}`
+    rows.push(
+      `  ${s.provider.padEnd(11)} ${dot}  key: ${tui.white(s.masked.padEnd(14))} ${tui.gray(`(${s.source})`)}  ${tui.gray(`${s.provider}/${preset}`)}`
     );
   }
-  return lines.join("\n");
+  return renderBox(
+    "7A Models & Providers",
+    rows,
+    "Switch with: 7a models set <provider>/<model> · 7a launch"
+  );
 }
 
 export async function runConfigCommand(
@@ -556,14 +706,16 @@ export async function runSessionsCommand(
   if (files.length === 0) return "No sessions recorded yet.";
 
   const transcript = new TranscriptService(ctx.paths.sessionsDir);
-  const rows: string[] = ["Sessions", "---------------------------------"];
+  const rows: string[] = [];
   for (const file of files) {
     const id = file.replace(/\.jsonl$/, "");
     const msgs = await transcript.read(id);
     const stat = await fs.stat(path.join(ctx.paths.sessionsDir, file));
-    rows.push(`  - ${id.padEnd(20)} ${String(msgs.length).padStart(4)} msgs   updated ${stat.mtime.toISOString().slice(0, 19)}`);
+    rows.push(
+      `${tui.white(id.padEnd(22))} ${tui.green(String(msgs.length).padStart(4))} msgs   ${tui.gray(stat.mtime.toISOString().slice(0, 19))}`
+    );
   }
-  return rows.join("\n");
+  return renderBox("7A Sessions", rows, "Inspect a session: 7a sessions show <id>");
 }
 
 export async function runMemoryCliCommand(
@@ -592,13 +744,11 @@ export async function runMemoryCliCommand(
     }
 
     const [facts, pending] = await Promise.all([memoryFile.listFacts(), memoryFile.listPending()]);
-    return [
-      "7A Memory Status",
-      "---------------------------------",
-      `MEMORY.md facts:         ${facts.length}`,
-      `MEMORY.pending.md queue: ${pending.length}`,
-      `SQLite index path:       ${ctx.paths.sqliteIndexPath}`,
-    ].join("\n");
+    return renderBox("7A Memory Status", [
+      { label: "MEMORY.md", value: `${tui.green(String(facts.length))} verified facts` },
+      { label: "Pending", value: `${tui.amber(String(pending.length))} quarantined facts` },
+      { label: "SQLite", value: tui.gray(ctx.paths.sqliteIndexPath) },
+    ]);
   } finally {
     sqlite.close();
   }
@@ -645,19 +795,23 @@ export async function runSkillsCliCommand(
   const dirs = entries.filter((e) => e.isDirectory());
   if (dirs.length === 0) return `No skills installed in ${ctx.paths.skillsDir}`;
 
-  const lines = ["Installed Skills", "---------------------------------"];
+  const rows: string[] = [];
   for (const dir of dirs) {
     try {
       const raw = await fs.readFile(path.join(ctx.paths.skillsDir, dir.name, "SKILL.md"), "utf-8");
       const parsed = parseSkillMarkdown(raw, dir.name);
       const verified = await lockService.verify(dir.name, raw);
-      const tag = verified ? "✅ verified  " : "⚠️ unapproved";
-      lines.push(`  - ${dir.name.padEnd(18)} [${tag}] ${parsed.description}`);
+      const tag = verified ? tui.green("✓ verified  ") : tui.amber("⚠ unapproved");
+      rows.push(`${tui.white(dir.name.padEnd(18))} [${tag}] ${tui.gray(parsed.description)}`);
     } catch {
-      lines.push(`  - ${dir.name.padEnd(18)} [❌ missing SKILL.md]`);
+      rows.push(`${tui.white(dir.name.padEnd(18))} [${tui.red("✗ missing SKILL.md")}]`);
     }
   }
-  return lines.join("\n");
+  return renderBox(
+    "7A Installed Skills",
+    rows,
+    "Approve or inspect: 7a skills approve <name> · 7a skills info <name>"
+  );
 }
 
 export async function runCronCliCommand(
@@ -691,12 +845,14 @@ export async function runCronCliCommand(
 
   const jobs = await cron.list();
   if (jobs.length === 0) return "No scheduled cron jobs configured.";
-  return jobs
-    .map(
+  return renderBox(
+    "7A Scheduled Cron Jobs",
+    jobs.map(
       (j) =>
-        `  - ${j.id} (${j.name}) [${j.schedule}] runs=${j.runCount} last=${j.lastStatus ?? "never"}`
-    )
-    .join("\n");
+        `${tui.white(j.id)} (${tui.white(j.name)}) ${tui.green(`[${j.schedule}]`)} ${tui.gray(`runs=${j.runCount} last=${j.lastStatus ?? "never"}`)}`
+    ),
+    'Add job: 7a cron add <name> "@every 30m" "<prompt>"'
+  );
 }
 
 export async function runLogsCommand(
@@ -709,9 +865,72 @@ export async function runLogsCommand(
   const entries = await audit.readRecent(limit);
 
   if (entries.length === 0) return "No audit logs recorded yet.";
-  return entries
-    .map((e) => `${e.ts ?? ""} [${e.event}]${e.tool ? ` tool=${e.tool}` : ""}${e.error ? ` err=${e.error}` : ""}`)
-    .join("\n");
+  return renderBox(
+    `7A Audit Logs (last ${entries.length})`,
+    entries.map(
+      (e) =>
+        `${tui.gray(e.ts?.slice(0, 19) ?? "")} ${tui.white(`[${e.event}]`)}${e.tool ? ` ${tui.green(`tool=${e.tool}`)}` : ""}${e.error ? ` ${tui.red(`err=${e.error}`)}` : ""}`
+    )
+  );
+}
+
+const KNOWN_CLI_COMMANDS = [
+  "launch",
+  "setup",
+  "configure",
+  "config",
+  "models",
+  "doctor",
+  "health",
+  "gateway",
+  "daemon",
+  "chat",
+  "status",
+  "sessions",
+  "memory",
+  "skills",
+  "cron",
+  "telegram",
+  "logs",
+  "stats",
+  "index",
+] as const;
+
+function editDistance(a: string, b: string): number {
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () =>
+    new Array<number>(b.length + 1).fill(0)
+  );
+  for (let i = 0; i <= a.length; i++) dp[i]![0] = i;
+  for (let j = 0; j <= b.length; j++) dp[0]![j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i]![j] = Math.min(
+        dp[i - 1]![j]! + 1,
+        dp[i]![j - 1]! + 1,
+        dp[i - 1]![j - 1]! + cost
+      );
+    }
+  }
+  return dp[a.length]![b.length]!;
+}
+
+/**
+ * Suggests the closest valid 7A CLI command for common typos like `lanuch` -> `launch`.
+ */
+export function suggestCommand(unknownCmd: string): string | null {
+  const clean = unknownCmd.trim().toLowerCase();
+  if (!clean) return null;
+  let best: string | null = null;
+  let bestDist = 3;
+  for (const candidate of KNOWN_CLI_COMMANDS) {
+    const d = editDistance(clean, candidate);
+    if (d < bestDist) {
+      bestDist = d;
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 export async function runTelegramCliCommand(

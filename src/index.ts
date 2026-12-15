@@ -64,6 +64,7 @@ import {
   runSkillsCliCommand,
   runStatusCommand,
   runTelegramCliCommand,
+  suggestCommand,
 } from "./cli/commands.js";
 
 function extractGlobalFlags(argv: string[]): { profile?: string; rest: string[] } {
@@ -83,33 +84,54 @@ function extractGlobalFlags(argv: string[]): { profile?: string; rest: string[] 
   return profile ? { profile, rest } : { rest };
 }
 
-function printUsage(): void {
+function printUsage(unknownCommand?: string): void {
+  const cmdRow = (cmd: string, desc: string) =>
+    `${tui.white(cmd.padEnd(40))} ${tui.gray(desc)}`;
+
+  console.log();
   console.log(
-    [
-      "7A — Local-First Personal AI Agent CLI",
-      "",
-      "Setup & Configuration:",
-      "  7a launch [--baseline]                 Interactive setup wizard",
-      "  7a configure [--section <name>]        Configure model, gateway, budget, or security",
-      "  7a config get | set <path> <value>     Inspect or update ~/.7a/7a.json",
-      "  7a models list | set <provider/model>  Manage Claude, GPT, Gemini, OpenRouter, Groq, Ollama",
-      "  7a doctor                              Verify config, keys, Ollama, and SQLite health",
-      "",
-      "Gateway, Chat & Diagnostics:",
-      "  7a gateway [start|status]              Start or check the 127.0.0.1 WebSocket gateway",
-      "  7a chat [-q \"<query>\"] [-s <session>]  Interactive chat or one-shot query",
-      "  7a status [--json]                     Overview of gateway, models, memory, and spend",
-      "  7a sessions [list|show <id>]           Inspect conversation transcripts",
-      "  7a memory [status|search <q>|index]    Query or rebuild MEMORY.md + index.sqlite",
-      "  7a skills [list|info|approve <name>]   Inspect or SHA-256 pin workspace skills",
-      "  7a cron [list|add|remove]              Manage scheduled autonomous agent prompts",
-      "  7a telegram [setup|allow <id>|status]  Control 7A from your phone via Telegram",
-      "  7a logs [--tail <n>]                   Inspect recent redacted audit.jsonl entries",
-      "  7a stats [YYYY-MM-DD|all]              Show turns, tools, tokens, and INR spend",
-      "",
-      "Global Flag: --profile <name> (-p <name>) isolates state to ~/.7a-<name>",
-    ].join("\n")
+    `${tui.white(tui.bold("◆ 7A"))} ${tui.gray("v0.1.0 — Local-First Personal AI Agent CLI")}`
   );
+  console.log(tui.hairline("─".repeat(78)));
+
+  if (unknownCommand && !["help", "--help", "-h"].includes(unknownCommand)) {
+    const suggestion = suggestCommand(unknownCommand);
+    const hint = suggestion
+      ? ` Did you mean ${tui.green(`7a ${suggestion}`)}?`
+      : "";
+    console.log(`${tui.red(`✗ Unknown command '${unknownCommand}'.`)}${hint}`);
+    console.log();
+  }
+
+  console.log(
+    renderBox("Setup & Configuration", [
+      cmdRow("7a launch [--baseline]", "Easy interactive setup wizard"),
+      cmdRow("7a configure [--section <name>]", "Configure model, gateway, budget, security, telegram"),
+      cmdRow("7a config get | set <path> <value>", "Inspect or update ~/.7a/7a.json"),
+      cmdRow("7a models list | set <provider/model>", "Manage Claude, GPT, Gemini, OpenRouter, Groq, Ollama"),
+      cmdRow("7a doctor", "Verify config, API keys, Ollama & SQLite health"),
+    ])
+  );
+  console.log();
+  console.log(
+    renderBox(
+      "Gateway, Chat & Diagnostics",
+      [
+        cmdRow("7a gateway [start|status]", "Start or check the 127.0.0.1 WebSocket daemon"),
+        cmdRow('7a chat [-q "<query>"] [-s <session>]', "Interactive TUI chat or one-shot query"),
+        cmdRow("7a status [--json]", "Overview of gateway, models, memory, and spend"),
+        cmdRow("7a sessions [list|show <id>]", "Inspect conversation transcripts"),
+        cmdRow("7a memory [status|search <q>|index]", "Query or rebuild MEMORY.md + index.sqlite"),
+        cmdRow("7a skills [list|info|approve <name>]", "Inspect or SHA-256 pin workspace skills"),
+        cmdRow("7a cron [list|add|remove]", "Manage scheduled autonomous agent prompts"),
+        cmdRow("7a telegram [setup|allow <id>|status]", "Control 7A from your phone via Telegram"),
+        cmdRow("7a logs [--tail <n>]", "Inspect recent redacted audit.jsonl entries"),
+        cmdRow("7a stats [YYYY-MM-DD|all]", "Show turns, tools, tokens, and INR spend"),
+      ],
+      "Global Flag: --profile <name> (-p <name>) isolates state to ~/.7a-<name>"
+    )
+  );
+  console.log();
 }
 
 async function main(): Promise<void> {
@@ -447,7 +469,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  printUsage();
+  printUsage(command);
+  if (command && !["help", "--help", "-h"].includes(command)) {
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err) => {

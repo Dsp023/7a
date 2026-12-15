@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { AuditEntry } from "./audit-log.js";
 import { UsageEntry } from "./budget.js";
+import { renderBox, tui } from "../cli/tui.js";
 
 export interface ActivityStats {
   dateLabel: string;
@@ -99,16 +100,14 @@ export class StatsService {
 
   formatReport(stats: ActivityStats): string {
     const totalTools = stats.toolCompleted + stats.toolFailed;
-    return [
-      `7A Activity (${stats.dateLabel})`,
-      "---------------------------------",
-      `Agent turns:       ${stats.agentTurns}`,
-      `Tool calls:        ${totalTools} (${stats.toolCompleted} ok, ${stats.toolFailed} failed)`,
-      `Skills loaded:     ${stats.skillsLoaded}`,
-      `Compactions:       ${stats.compactions}`,
-      `Sub-agents:        ${stats.subagentsSpawned}`,
-      `LLM tokens:        ${stats.totalTokens.toLocaleString()}`,
-      `Estimated cost:    ₹${stats.estimatedCostInr.toFixed(2)}`,
-    ].join("\n");
+    return renderBox(`7A Activity (${stats.dateLabel})`, [
+      `Agent turns:       ${tui.white(String(stats.agentTurns))}`,
+      `Tool calls:        ${tui.white(`${totalTools} (${stats.toolCompleted} ok, ${stats.toolFailed} failed)`)}`,
+      `Skills loaded:     ${tui.white(String(stats.skillsLoaded))}`,
+      `Compactions:       ${tui.white(String(stats.compactions))}`,
+      `Sub-agents:        ${tui.white(String(stats.subagentsSpawned))}`,
+      `LLM tokens:        ${tui.white(stats.totalTokens.toLocaleString())}`,
+      `Estimated cost:    ${tui.green(`₹${stats.estimatedCostInr.toFixed(2)}`)}`,
+    ]);
   }
 }

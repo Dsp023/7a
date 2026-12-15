@@ -17,6 +17,7 @@ import {
   runSessionsCommand,
   runSkillsCliCommand,
   runStatusCommand,
+  suggestCommand,
 } from "../../src/cli/commands.js";
 import { AuditLogService } from "../../src/workspace/audit-log.js";
 import { MemoryFileService } from "../../src/workspace/memory-file.js";
@@ -127,5 +128,12 @@ describe("7A Terminal CLI Commands (7a launch suite)", () => {
     expect(migrated.gateway.port).toBe(7272);
     expect(migrated.budget.monthlyBudgetInr).toBe(200);
     expect(await ctx.credentials.getApiKey("gemini")).toBe("AIzaMigratedKey1234");
+  });
+
+  it("suggests closest CLI commands on common typos", () => {
+    expect(suggestCommand("lanuch")).toBe("launch");
+    expect(suggestCommand("staus")).toBe("status");
+    expect(suggestCommand("telegran")).toBe("telegram");
+    expect(suggestCommand("zzzzzzzzz")).toBeNull();
   });
 });
