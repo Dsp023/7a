@@ -19,7 +19,8 @@ export type AuditEvent =
 | "subagent_spawned"
 | "kill_switch_triggered"
 | "agent_completed"
-| "agent_stopping";
+| "agent_stopping"
+| "telegram_unauthorized";
 
 export interface AuditEntry{
     ts?: string;

@@ -9,6 +9,7 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
     /AIza[0-9A-Za-z\-_]{20,}/g,                         
   /sk-[A-Za-z0-9\-_]{16,}/g,                             
   /gh[pousr]_[A-Za-z0-9]{20,}/g,                          
+  /(?<![0-9])\d{8,12}:[A-Za-z0-9_-]{30,}/g,
   /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi,                    
   /eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g 
 

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { atomicWrite } from "../workspace/memory-file.js";
 import { PROVIDER_IDS, ProviderId } from "./config.service.js";
 
-export type CredentialsMap = Partial<Record<ProviderId, string>>;
+export type CredentialsMap = Partial<Record<ProviderId | "telegram", string>>;
 
 const ENV_KEY_BY_PROVIDER: Record<ProviderId, string[]> = {
   gemini: ["GEMINI_API_KEY", "LLM_API_KEY"],
@@ -58,6 +58,25 @@ export class CredentialsService {
       delete all[provider];
     } else {
       all[provider] = clean;
+    }
+    await atomicWrite(this.credentialsPath, JSON.stringify(all, null, 2) + "\n");
+  }
+
+  async getTelegramToken(): Promise<string | undefined> {
+    const envVal = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    if (envVal) return envVal;
+    const stored = await this.readAll();
+    const val = stored.telegram?.trim();
+    return val || undefined;
+  }
+
+  async setTelegramToken(botToken: string): Promise<void> {
+    const all = await this.readAll();
+    const clean = botToken.trim();
+    if (!clean) {
+      delete all.telegram;
+    } else {
+      all.telegram = clean;
     }
     await atomicWrite(this.credentialsPath, JSON.stringify(all, null, 2) + "\n");
   }

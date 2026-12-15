@@ -13,8 +13,9 @@ import { get_system_info } from "./tools/builtins/get-system-info.tool.js";
 import { createCronTool } from "./tools/builtins/cron.tool.js";
 import { AgentLoop } from "./agent/agent-loop.js";
 import { GatewayServer } from "./daemon/gateway.js";
-import { formatGatewayLogLine, renderBox, renderHeroTitle, tui } from "./cli/tui.js";
+import { formatClock, formatGatewayLogLine, renderBox, renderHeroTitle, tui } from "./cli/tui.js";
 import { CliChannel } from "./channels/cli.channel.js";
+import { TelegramChannel } from "./channels/telegram.channel.js";
 import { MemoryFileService } from "./workspace/memory-file.js";
 import { SqliteIndexService } from "./workspace/sqlite-index.js";
 import { ContextBuilder } from "./agent/context-builder.js";
@@ -56,6 +57,7 @@ import {
   runSessionsCommand,
   runSkillsCliCommand,
   runStatusCommand,
+  runTelegramCliCommand,
 } from "./cli/commands.js";
 
 function extractGlobalFlags(argv: string[]): { profile?: string; rest: string[] } {
@@ -95,6 +97,7 @@ function printUsage(): void {
       "  7a memory [status|search <q>|index]    Query or rebuild MEMORY.md + index.sqlite",
       "  7a skills [list|info|approve <name>]   Inspect or SHA-256 pin workspace skills",
       "  7a cron [list|add|remove]              Manage scheduled autonomous agent prompts",
+      "  7a telegram [setup|allow <id>|status]  Control 7A from your phone via Telegram",
       "  7a logs [--tail <n>]                   Inspect recent redacted audit.jsonl entries",
       "  7a stats [YYYY-MM-DD|all]              Show turns, tools, tokens, and INR spend",
       "",
@@ -163,6 +166,11 @@ async function main(): Promise<void> {
 
   if (command === "cron") {
     console.log(await runCronCliCommand(cliCtx, args));
+    return;
+  }
+
+  if (command === "telegram") {
+    console.log(await runTelegramCliCommand(cliCtx, args));
     return;
   }
 
@@ -299,6 +307,37 @@ async function main(): Promise<void> {
     );
 
     const addr = await gateway.start();
+
+    let telegramChannel: TelegramChannel | null = null;
+    let telegramStatusRow = tui.gray("disabled (run: 7a telegram setup)");
+    if (config.channels.telegram.enabled) {
+      const tgToken = await cliCtx.credentials.getTelegramToken();
+      if (!tgToken) {
+        telegramStatusRow = tui.red("enabled, missing bot token (run: 7a telegram setup)");
+      } else {
+        try {
+          telegramChannel = new TelegramChannel({
+            botToken: tgToken,
+            wsUrl: `ws://${addr.host}:${addr.port}`,
+            authToken,
+            allowedUserIds: config.channels.telegram.allowedUserIds,
+            pollTimeoutSec: config.channels.telegram.pollTimeoutSec,
+            auditlog,
+            onLog: (msg) => {
+              console.log(`${tui.gray(`[${formatClock()}]`)} ${tui.cyan("📱")} ${msg}`);
+            },
+          });
+          await telegramChannel.start();
+          telegramStatusRow = `${tui.green(`● @${telegramChannel.username}`)} ${tui.gray(`(${config.channels.telegram.allowedUserIds.length} allowed)`)}`;
+        } catch (err: unknown) {
+          telegramChannel = null;
+          telegramStatusRow = tui.red(
+            `failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
     const [skillsList, cronJobs] = await Promise.all([
       skillLoader.listIndex(),
       cron.list(),
@@ -310,6 +349,10 @@ async function main(): Promise<void> {
       ...(config.agent.model.fallbacks.length > 0
         ? [{ label: "Fallbacks", value: tui.blue(config.agent.model.fallbacks.join(" -> ")) }]
         : []),
+      {
+        label: "Telegram",
+        value: telegramStatusRow,
+      },
       {
         label: "Security",
         value: `${tui.amber(config.security.permissionMode)}${config.security.dryRun ? tui.red(" (dry-run)") : ""}`,
@@ -354,6 +397,7 @@ async function main(): Promise<void> {
 
       killSwitch.trigger();
       cron.stop();
+      await telegramChannel?.stop();
       await processTools.manager.stopAll();
       confirmation.cancelAll();
       await gateway.stop();

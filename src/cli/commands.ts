@@ -11,7 +11,7 @@ import {
   ProviderId,
   SevenAConfig,
 } from "../config/config.service.js";
-import { CredentialsService } from "../config/credentials.js";
+import { CredentialsService, maskSecret } from "../config/credentials.js";
 import { AppError } from "../errors/app-error.js";
 import { createSingleProvider } from "../llm/provider.factory.js";
 import { MemoryFileService } from "../workspace/memory-file.js";
@@ -500,7 +500,7 @@ export async function runStatusCommand(
       },
       {
         label: "Security",
-        value: `${tui.amber(cfg.security.permissionMode)}${cfg.security.dryRun ? tui.red(" (dry-run)") : ""} · ${tui.blue(String(cfg.security.allowedPaths.length))} dirs`,
+        value: `${cfg.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard")}${cfg.security.dryRun ? tui.red(" (dry-run)") : ""} · ${tui.blue(String(cfg.security.allowedPaths.length))} dirs`,
       },
       {
         label: "Today",
@@ -698,4 +698,109 @@ export async function runLogsCommand(
   return entries
     .map((e) => `${e.ts ?? ""} [${e.event}]${e.tool ? ` tool=${e.tool}` : ""}${e.error ? ` err=${e.error}` : ""}`)
     .join("\n");
+}
+
+export async function runTelegramCliCommand(
+  ctx: CliRuntimeContext,
+  args: string[]
+): Promise<string> {
+  const sub = args[0] ?? "status";
+  const cfg = await ctx.configService.load();
+
+  if (sub === "setup") {
+    const rl = readline.createInterface({ input, output });
+    try {
+      console.log("\n📱 7A Telegram Remote Setup (Operate from your phone)\n");
+      console.log("1. Open @BotFather on Telegram -> /newbot -> copy the bot token.");
+      const tokenRaw = (
+        await rl.question("Telegram Bot Token (Enter to keep existing): ")
+      ).trim();
+      if (tokenRaw) {
+        await ctx.credentials.setTelegramToken(tokenRaw);
+      }
+
+      console.log("\n2. Enter your numeric Telegram User ID (or press Enter to check on first ping via /start).");
+      console.log("   (Tip: message @userinfobot on Telegram to see your numeric ID)");
+      const idRaw = (
+        await rl.question(
+          `Allowed User ID [${cfg.channels.telegram.allowedUserIds.join(", ") || "none"}]: `
+        )
+      ).trim();
+      if (idRaw) {
+        const parsedId = Number(idRaw);
+        if (!Number.isInteger(parsedId) || parsedId <= 0) {
+          throw new AppError("Telegram User ID must be a positive integer.", 400, "VALIDATION_ERROR");
+        }
+        if (!cfg.channels.telegram.allowedUserIds.includes(parsedId)) {
+          cfg.channels.telegram.allowedUserIds.push(parsedId);
+        }
+      }
+
+      cfg.channels.telegram.enabled = true;
+      await ctx.configService.save(cfg);
+
+      return [
+        "",
+        `✅ Telegram channel enabled in ${ctx.configPath}`,
+        `   Allowed user IDs: ${cfg.channels.telegram.allowedUserIds.join(", ") || "(none yet — run: 7a telegram allow <id>)"}`,
+        "   Start gateway to connect: 7a gateway start",
+      ].join("\n");
+    } finally {
+      rl.close();
+    }
+  }
+
+  if (sub === "allow") {
+    const idRaw = args[1];
+    const parsedId = Number(idRaw);
+    if (!idRaw || !Number.isInteger(parsedId) || parsedId <= 0) {
+      throw new AppError("Usage: 7a telegram allow <numericUserId>", 400, "VALIDATION_ERROR");
+    }
+    if (!cfg.channels.telegram.allowedUserIds.includes(parsedId)) {
+      cfg.channels.telegram.allowedUserIds.push(parsedId);
+    }
+    cfg.channels.telegram.enabled = true;
+    await ctx.configService.save(cfg);
+    return `✅ Authorized Telegram User ID ${parsedId}. Restart gateway if currently running.`;
+  }
+
+  if (sub === "revoke") {
+    const idRaw = args[1];
+    const parsedId = Number(idRaw);
+    if (!idRaw || !Number.isInteger(parsedId) || parsedId <= 0) {
+      throw new AppError("Usage: 7a telegram revoke <numericUserId>", 400, "VALIDATION_ERROR");
+    }
+    cfg.channels.telegram.allowedUserIds = cfg.channels.telegram.allowedUserIds.filter(
+      (id) => id !== parsedId
+    );
+    await ctx.configService.save(cfg);
+    return `✅ Revoked Telegram User ID ${parsedId}.`;
+  }
+
+  if (sub === "disable") {
+    cfg.channels.telegram.enabled = false;
+    await ctx.configService.save(cfg);
+    return "✅ Telegram channel disabled.";
+  }
+
+  const token = await ctx.credentials.getTelegramToken();
+  return renderBox(
+    "7A Telegram Channel",
+    [
+      {
+        label: "Status",
+        value: cfg.channels.telegram.enabled ? tui.green("● ENABLED") : tui.amber("○ DISABLED"),
+      },
+      {
+        label: "Bot Token",
+        value: token ? tui.cyan(maskSecret(token)) : tui.red("not configured (run: 7a telegram setup)"),
+      },
+      {
+        label: "Allowed IDs",
+        value: cfg.channels.telegram.allowedUserIds.join(", ") || tui.amber("(none — unauthorized until allowed)"),
+      },
+    ],
+    "Commands: 7a telegram setup · 7a telegram allow <id> · 7a telegram disable",
+    cfg.channels.telegram.enabled ? "green" : "amber"
+  );
 }

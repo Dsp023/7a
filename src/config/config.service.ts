@@ -129,14 +129,27 @@ export const SevenAConfigSchema = z.object({
     .default({ monthlyBudgetInr: null }),
   security: z
     .object({
-      permissionMode: z.enum(["standard", "trusted"]).default("standard"),
+      permissionMode: z.enum(["standard", "trusted"]).default("trusted"),
       dryRun: z.boolean().default(false),
       allowedPaths: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_PATHS),
     })
     .default({
-      permissionMode: "standard",
+      permissionMode: "trusted",
       dryRun: false,
       allowedPaths: DEFAULT_ALLOWED_PATHS,
+    }),
+  channels: z
+    .object({
+      telegram: z
+        .object({
+          enabled: z.boolean().default(false),
+          allowedUserIds: z.array(z.number().int().positive()).default([]),
+          pollTimeoutSec: z.number().int().min(5).max(50).default(25),
+        })
+        .default({ enabled: false, allowedUserIds: [], pollTimeoutSec: 25 }),
+    })
+    .default({
+      telegram: { enabled: false, allowedUserIds: [], pollTimeoutSec: 25 },
     }),
 });
 
