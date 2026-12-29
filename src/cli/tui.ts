@@ -446,14 +446,22 @@ export function formatGatewayLogLine(entry: GatewayLogEvent): string | null {
       switch (ev.type) {
         case "turn_started":
           return `${clock}  ${tui.white("◆")} Turn started ${tui.gray(`(${ev.sessionId})`)}`;
+        case "llm_request":
+          return null;
         case "llm_usage":
           return `${clock}    ${tui.gray(`↳ step ${ev.iteration}: ${ev.inputTokens} in / ${ev.outputTokens} out`)}`;
+        case "tool_requested":
+          return null;
         case "tool_started":
           return `${clock}    ${tui.gray("⋯")} ${tui.white(ev.tool)}${ev.summary ? ` ${tui.gray(ev.summary)}` : ""}`;
         case "tool_completed":
           return `${clock}    ${tui.green("✓")} ${tui.green(ev.tool)}${ev.summary ? ` ${tui.white(ev.summary)}` : ""} ${tui.gray(`· ${ev.durationMs}ms`)}`;
         case "tool_failed":
           return `${clock}    ${tui.red("✗")} ${tui.red(`${ev.tool} (${ev.error})`)} ${tui.gray(`· ${ev.durationMs}ms`)}`;
+        case "memory_written":
+          return `${clock}    ${tui.gray("↳ memory updated")} ${tui.white(ev.tool)}`;
+        case "memory_retrieved":
+          return null;
         case "turn_completed":
           return `${clock}  ${tui.green("✓")} ${tui.white("Turn completed")} ${tui.gray(`(${ev.iterations} step${ev.iterations === 1 ? "" : "s"})`)}`;
         case "turn_failed":

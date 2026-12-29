@@ -24,6 +24,7 @@ export function createLoadSkillTool(skillLoader: SkillLoader): Tool {
         name: skill.name,
         description: skill.description,
         allowedTools: skill.allowedTools,
+        allowedToolsNarrowing: skill.allowedTools,
         instructions: skill.body,
       };
     },

@@ -323,7 +323,7 @@ describe("AgentLoop (End-to-End)", () => {
 
   it("8. narrows allowed tools via declarative allowedToolsNarrowing, enforces per-turn quota circuit breakers, and emits structured events", async () => {
     const { QuotaService } = await import("../../src/workspace/budget.js");
-    const quota = new QuotaService(path.join(tmpDir, "usage.jsonl"), {
+    const quota = new QuotaService(path.join(tempDir, "usage.jsonl"), {
       dailyMaxTokens: 100_000,
       dailyMaxRequests: 100,
       perTurnMaxTokens: 50,

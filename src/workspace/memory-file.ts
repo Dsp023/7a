@@ -5,6 +5,7 @@ import path from "node:path";
 import { LaneQueue } from "../queue/lane-queue.js";
 import { redactSecrets } from "../security/redact.js";
 import { WorkspacePaths } from "../bootstrap.js";
+import type { MemoryStore } from "./memory-store.interface.js";
 
 export type MemorySource = "explicit" | "compaction" | "manual";
 
@@ -112,7 +113,7 @@ export function serializeMemoryMarkdown(facts: MemoryFact[], header = MEMORY_HEA
   return sections.join("\n") + "\n";
 }
 
-export class MemoryFileService {
+export class MemoryFileService implements MemoryStore {
   private static readonly MEMORY_LANE = "workspace:memory";
 
   constructor(

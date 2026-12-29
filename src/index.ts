@@ -230,8 +230,9 @@ async function main(): Promise<void> {
   }
 
   if (command === "daemon" || (command === "gateway" && (args[0] === undefined || args[0] === "start"))) {
+    const logger = createRedactedLogger();
     const queue = new LaneQueue();
-    const transcript = new TranscriptService(paths.sessionsDir);
+    const transcript = new TranscriptService(paths.sessionsDir, logger);
     const auditlog = new AuditLogService(paths.auditLogPath);
     const memoryFile = new MemoryFileService(paths, queue);
     const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
@@ -301,9 +302,12 @@ async function main(): Promise<void> {
       sqliteIndex,
       transcript,
       auditlog,
+      quota,
+      killSwitch,
+      logger,
+      modelName: primaryParsed.model,
     });
 
-    const logger = createRedactedLogger();
     const agent = new AgentLoop({
       llm,
       registry,
@@ -323,8 +327,8 @@ async function main(): Promise<void> {
     agentRef = agent;
 
     const subAgentManager = new SubAgentManager({
-      runChild: (childSessionId, task, allowedTools, depth) =>
-        agent.runTurn(childSessionId, task, allowedTools, depth),
+      runChild: (childSessionId, task, allowedTools, depth, options) =>
+        agent.runTurn(childSessionId, task, allowedTools, depth, options),
       allToolNames: () => registry.list().map((t) => t.name),
       auditlog,
       killSwitch,

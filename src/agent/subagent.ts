@@ -9,6 +9,7 @@ export interface SpawnSubAgentParams {
   parentSessionId: string;
   parentDepth: number;
   parentAllowedTools?: Set<string> | undefined;
+  parentTainted?: boolean | undefined;
   task: string;
   requestedTools?: string[] | undefined;
 }
@@ -21,11 +22,16 @@ export interface SubAgentResult {
   error?: string | undefined;
 }
 
+export interface ChildRunnerOptions {
+  parentTainted?: boolean | undefined;
+}
+
 export type ChildRunner = (
   childSessionId: string,
   task: string,
   allowedTools: Set<string>,
-  depth: number
+  depth: number,
+  options?: ChildRunnerOptions
 ) => Promise<AgentRunResult>;
 
 /**
@@ -87,6 +93,7 @@ export class SubAgentManager {
 
     const subId = crypto.randomUUID().slice(0, 6);
     const subSessionId = `${params.parentSessionId}.sub_${subId}`;
+    const parentTainted = Boolean(params.parentTainted);
 
     this.activeByParent.set(params.parentSessionId, currentActive + 1);
     this.deps.killSwitch?.registerParent(subSessionId, params.parentSessionId);
@@ -98,6 +105,7 @@ export class SubAgentManager {
         subSessionId,
         depth: params.parentDepth + 1,
         allowedTools: Array.from(childTools),
+        parentTainted,
       },
     });
 
@@ -106,7 +114,8 @@ export class SubAgentManager {
         subSessionId,
         params.task,
         childTools,
-        params.parentDepth + 1
+        params.parentDepth + 1,
+        { parentTainted }
       );
 
       const rawSummary = childResult.message ?? childResult.error ?? "";
@@ -119,8 +128,8 @@ export class SubAgentManager {
         success: childResult.success,
         subSessionId,
         summary: redactedSummary,
-        untrustedContentSeen: Boolean(childResult.untrustedContentSeen),
-        error: childResult.error,
+        untrustedContentSeen: Boolean(parentTainted || childResult.untrustedContentSeen),
+        ...(childResult.error !== undefined ? { error: childResult.error } : {}),
       };
     } finally {
       this.deps.killSwitch?.unregisterChild(subSessionId);

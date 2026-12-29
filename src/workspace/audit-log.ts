@@ -16,6 +16,7 @@ export type AuditEvent =
 | "memory_retrieved"
 | "memory_written"
 | "compaction_flushed"
+| "compaction_failed"
 | "subagent_spawned"
 | "kill_switch_triggered"
 | "agent_completed"

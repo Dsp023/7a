@@ -165,9 +165,9 @@ describe("CompactionService (Pre-Compaction Memory Flush)", () => {
       contextLimitTokens: 100,
     });
 
-    const m1 = { sessionId: "s_fail", role: "user" as const, trust: "trusted" as const, content: "A".repeat(160) };
-    const m2 = { sessionId: "s_fail", role: "assistant" as const, trust: "trusted" as const, content: "B".repeat(160) };
-    const m3 = { sessionId: "s_fail", role: "user" as const, trust: "trusted" as const, content: "Latest" };
+    const m1 = { sessionId: "s_fail", role: "user" as const, trust: "trusted" as const, content: "A".repeat(100) };
+    const m2 = { sessionId: "s_fail", role: "assistant" as const, trust: "trusted" as const, content: "B".repeat(100) };
+    const m3 = { sessionId: "s_fail", role: "user" as const, trust: "trusted" as const, content: "C".repeat(100) };
     await transcript.append("s_fail", m1);
     await transcript.append("s_fail", m2);
     await transcript.append("s_fail", m3);

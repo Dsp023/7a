@@ -32,6 +32,7 @@ export function createSessionsSpawnTool(manager: SubAgentManager): Tool {
         parentSessionId: context.sessionId,
         parentDepth: context.depth,
         parentAllowedTools: context.activeAllowedTools,
+        parentTainted: context.untrustedContentSeen,
         task: parsed.task,
         requestedTools: parsed.allowedTools,
       });

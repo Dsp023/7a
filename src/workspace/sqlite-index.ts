@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { MemoryFact } from './memory-file.js';
+import type { MemoryIndex } from './memory-store.interface.js';
 
 export interface IndexedSearchResult {
   source: string;
@@ -10,6 +11,7 @@ export interface IndexedSearchResult {
   text: string;
   importance: number;
   score: number;
+  updatedAt?: string | undefined;
 }
 
 export function serializeEmbedding(vector: number[]): Buffer {
@@ -41,7 +43,7 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-export class SqliteIndexService {
+export class SqliteIndexService implements MemoryIndex {
   private readonly db: Database.Database;
 
   constructor(private readonly dbPath: string) {
@@ -159,6 +161,7 @@ export class SqliteIndexService {
         c.ref,
         c.text,
         c.importance,
+        c.updated_at AS updatedAt,
         (-bm25(chunks_fts) * (1.0 + (c.importance / 10.0))) AS score
       FROM chunks_fts
       JOIN chunks c ON c.id = chunks_fts.rowid
@@ -189,13 +192,14 @@ export class SqliteIndexService {
     const queryVec = new Float32Array(queryEmbedding);
     const rows = this.db
       .prepare(
-        "SELECT source, ref, text, importance, embedding FROM chunks WHERE embedding IS NOT NULL"
+        "SELECT source, ref, text, importance, updated_at, embedding FROM chunks WHERE embedding IS NOT NULL"
       )
       .all() as Array<{
       source: string;
       ref: string;
       text: string;
       importance: number;
+      updated_at: string;
       embedding: Buffer;
     }>;
 
@@ -205,6 +209,7 @@ export class SqliteIndexService {
         ref: row.ref,
         text: row.text,
         importance: row.importance,
+        updatedAt: row.updated_at,
         sim: cosineSimilarity(queryVec, deserializeEmbedding(row.embedding)),
       }))
       .filter((r) => r.sim > 0)
@@ -213,7 +218,14 @@ export class SqliteIndexService {
 
     const rrfScores = new Map<
       string,
-      { source: string; ref: string; text: string; importance: number; rrf: number }
+      {
+        source: string;
+        ref: string;
+        text: string;
+        importance: number;
+        updatedAt: string | undefined;
+        rrf: number;
+      }
     >();
 
     const K = 60;
@@ -224,8 +236,12 @@ export class SqliteIndexService {
         ref: item.ref,
         text: item.text,
         importance: item.importance,
+        updatedAt: item.updatedAt,
         rrf: 0,
       };
+      if (!existing.updatedAt && item.updatedAt) {
+        existing.updatedAt = item.updatedAt;
+      }
       existing.rrf += 1 / (K + idx + 1);
       rrfScores.set(key, existing);
     });
@@ -237,8 +253,12 @@ export class SqliteIndexService {
         ref: item.ref,
         text: item.text,
         importance: item.importance,
+        updatedAt: item.updatedAt,
         rrf: 0,
       };
+      if (!existing.updatedAt && item.updatedAt) {
+        existing.updatedAt = item.updatedAt;
+      }
       existing.rrf += 1 / (K + idx + 1);
       rrfScores.set(key, existing);
     });
@@ -249,6 +269,7 @@ export class SqliteIndexService {
         ref: item.ref,
         text: item.text,
         importance: item.importance,
+        ...(item.updatedAt !== undefined ? { updatedAt: item.updatedAt } : {}),
         score: item.rrf * (1.0 + item.importance / 10.0),
       }))
       .sort((a, b) => b.score - a.score)
