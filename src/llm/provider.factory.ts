@@ -1,6 +1,8 @@
 import { parseModelRef, ProviderId, SevenAConfig } from "../config/config.service.js";
 import { CredentialsService } from "../config/credentials.js";
 import { AppError } from "../errors/app-error.js";
+import { createNoopLogger, Logger } from "../observability/logger.js";
+import { AuditLogService } from "../workspace/audit-log.js";
 import { AnthropicAdapter } from "./adapters/anthropic.adapter.js";
 import { GeminiAdapter } from "./adapters/gemini.adapter.js";
 import { OpenAICompatibleAdapter } from "./adapters/openai-compatible.adapter.js";
@@ -15,13 +17,25 @@ const DEFAULT_BASE_URLS: Partial<Record<ProviderId, string>> = {
   ollama: "http://localhost:11434/v1",
 };
 
+export interface SingleProviderOptions {
+  logger?: Logger | undefined;
+}
+
+export interface ProviderFactoryOptions {
+  logger?: Logger | undefined;
+  auditlog?: AuditLogService | undefined;
+  onInitWarning?: ((errors: string[]) => void) | undefined;
+}
+
 export async function createSingleProvider(
   modelRef: string,
   config: SevenAConfig,
-  credentials: CredentialsService
+  credentials: CredentialsService,
+  options?: SingleProviderOptions
 ): Promise<LLMProvider> {
   const { provider, model } = parseModelRef(modelRef);
   const apiKey = await credentials.getApiKey(provider);
+  const logger = options?.logger;
 
   switch (provider) {
     case "gemini": {
@@ -32,7 +46,7 @@ export async function createSingleProvider(
           "VALIDATION_ERROR"
         );
       }
-      return new GeminiAdapter({ apiKey, model });
+      return new GeminiAdapter({ apiKey, model, logger });
     }
 
     case "anthropic": {
@@ -43,7 +57,7 @@ export async function createSingleProvider(
           "VALIDATION_ERROR"
         );
       }
-      return new AnthropicAdapter({ apiKey, model });
+      return new AnthropicAdapter({ apiKey, model, logger });
     }
 
     case "openai":
@@ -65,6 +79,7 @@ export async function createSingleProvider(
         apiKey,
         extraHeaders:
           provider === "openrouter" ? { "X-Title": "7A Personal AI Agent" } : undefined,
+        logger,
       });
     }
 
@@ -75,6 +90,7 @@ export async function createSingleProvider(
         baseUrl,
         model,
         apiKey,
+        logger,
       });
     }
 
@@ -96,24 +112,33 @@ export async function createSingleProvider(
 
 export async function createConfiguredLLMProvider(
   config: SevenAConfig,
-  credentials: CredentialsService
+  credentials: CredentialsService,
+  options?: ProviderFactoryOptions
 ): Promise<LLMProvider> {
+  const logger = options?.logger ?? createNoopLogger();
   const refs = [config.agent.model.primary, ...config.agent.model.fallbacks];
   const candidates: FallbackCandidate[] = [];
   const errors: string[] = [];
 
   for (const ref of refs) {
     try {
-      const provider = await createSingleProvider(ref, config, credentials);
+      const provider = await createSingleProvider(ref, config, credentials, {
+        logger: options?.logger,
+      });
       candidates.push({ ref, provider });
     } catch (err: unknown) {
       errors.push(`${ref}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
+  if (errors.length > 0) {
+    logger.warn("One or more fallback LLM providers failed to initialize", { errors });
+    options?.onInitWarning?.(errors);
+  }
+
   if (candidates.length === 0) {
     throw new AppError(
-      `No configured LLM provider could be initialized. ${errors[0] ?? "Run `7a launch`."}`,
+      `No configured LLM provider could be initialized. ${errors.join("; ") || "Run `7a launch`."}`,
       400,
       "VALIDATION_ERROR"
     );
@@ -123,5 +148,8 @@ export async function createConfiguredLLMProvider(
     return candidates[0]!.provider;
   }
 
-  return new FallbackLLMProvider(candidates);
+  return new FallbackLLMProvider(candidates, {
+    logger: options?.logger,
+    auditlog: options?.auditlog,
+  });
 }

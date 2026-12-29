@@ -6,6 +6,7 @@ export type AuditEvent =
 | "agent_started"
 | "llm_request"
 | "llm_response"
+| "llm_failover"
 | "tool_requested"
 | "tool_completed"
 | "tool_failed"

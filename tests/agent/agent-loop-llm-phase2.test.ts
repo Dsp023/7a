@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentLoop } from "../../src/agent/agent-loop.js";
 import { CompactionService } from "../../src/agent/compaction.js";
 import { ContextBuilder } from "../../src/agent/context-builder.js";
+import { bootstrapWorkspace } from "../../src/bootstrap.js";
 import { LLMError, LLMProvider, LLMRequest } from "../../src/llm/llm.interface.js";
 import { LaneQueue } from "../../src/queue/lane-queue.js";
 import { KillSwitch } from "../../src/security/kill-switch.js";
@@ -46,56 +47,62 @@ describe("AgentLoop Phase 2 LLM integration", () => {
       },
     };
 
-    const memoryFile = new MemoryFileService(tmpDir);
-    await memoryFile.saveSoul("Helpful agent soul");
-    const sqliteIndex = new SqliteIndexService(path.join(tmpDir, "index.sqlite"));
-    const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex);
-    const transcript = new TranscriptService(path.join(tmpDir, "sessions"));
-    const auditlog = new AuditLogService(path.join(tmpDir, "audit.jsonl"));
-    const quota = new QuotaService(path.join(tmpDir, "usage.jsonl"), {
-      dailyMaxTokens: null,
-      dailyMaxRequests: null,
-      perTurnMaxTokens: null,
-      perTurnMaxSteps: null,
-    });
-    const killSwitch = new KillSwitch();
+    const paths = await bootstrapWorkspace(tmpDir);
+    const queue = new LaneQueue();
+    await fs.writeFile(paths.soulPath, "Helpful agent soul", "utf-8");
+    const memoryFile = new MemoryFileService(paths, queue);
+    const sqliteIndex = new SqliteIndexService(paths.sqliteIndexPath);
+    try {
+      const contextBuilder = new ContextBuilder(memoryFile, sqliteIndex);
+      const transcript = new TranscriptService(paths.sessionsDir);
+      const auditlog = new AuditLogService(paths.auditLogPath);
+      const quota = new QuotaService(paths.usageLogPath, {
+        dailyMaxTokens: null,
+        dailyMaxRequests: null,
+        perTurnMaxTokens: null,
+        perTurnMaxSteps: null,
+      });
+      const killSwitch = new KillSwitch();
 
-    const loop = new AgentLoop({
-      llm,
-      registry: new ToolRegistry(),
-      queue: new LaneQueue(),
-      contextBuilder,
-      transcript,
-      auditlog,
-      quota,
-      killSwitch,
-      modelName: "gemini-2.5-flash",
-    });
+      const loop = new AgentLoop({
+        llm,
+        registry: new ToolRegistry(),
+        queue,
+        contextBuilder,
+        transcript,
+        auditlog,
+        quota,
+        killSwitch,
+        modelName: "gemini-2.5-flash",
+      });
 
-    const result = await loop.runTurn("s1", "hello");
-    expect(result.success).toBe(true);
-    expect(receivedRequests[0]?.signal).toBeInstanceOf(AbortSignal);
-    expect(receivedRequests[0]?.staticSystemPrefix).toContain("Helpful agent soul");
+      const result = await loop.runTurn("s1", "hello");
+      expect(result.success).toBe(true);
+      expect(receivedRequests[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect(receivedRequests[0]?.staticSystemPrefix).toContain("Helpful agent soul");
 
-    const snapshot = quota.getSnapshot();
-    expect(snapshot.byProvider["anthropic"]).toMatchObject({
-      inputTokens: 100,
-      outputTokens: 20,
-      cachedInputTokens: 60,
-      requests: 1,
-    });
-    expect(snapshot.byProvider["gemini"]).toBeUndefined();
+      const snapshot = quota.getSnapshot();
+      expect(snapshot.byProvider["anthropic"]).toMatchObject({
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedInputTokens: 60,
+        requests: 1,
+      });
+      expect(snapshot.byProvider["gemini"]).toBeUndefined();
 
-    const entries = await auditlog.readRecent(20);
-    const llmResp = entries.find((e) => e.event === "llm_response");
-    expect(llmResp?.metadata).toMatchObject({
-      provider: "anthropic",
-      model: "claude-3-7-sonnet-latest",
-      fallbackFrom: "gemini/gemini-2.5-flash",
-      latencyMs: 42,
-      finishReason: "end_turn",
-      cachedInputTokens: 60,
-    });
+      const entries = await auditlog.readRecent(20);
+      const llmResp = entries.find((e) => e.event === "llm_response");
+      expect(llmResp?.metadata).toMatchObject({
+        provider: "anthropic",
+        model: "claude-3-7-sonnet-latest",
+        fallbackFrom: "gemini/gemini-2.5-flash",
+        latencyMs: 42,
+        finishReason: "end_turn",
+        cachedInputTokens: 60,
+      });
+    } finally {
+      sqliteIndex.close();
+    }
   });
 
   it("triggers forced compaction once and retries on context_length LLMError", async () => {
@@ -121,9 +128,11 @@ describe("AgentLoop Phase 2 LLM integration", () => {
       },
     };
 
-    const transcript = new TranscriptService(path.join(tmpDir, "sessions"));
-    const auditlog = new AuditLogService(path.join(tmpDir, "audit.jsonl"));
-    const memoryFile = new MemoryFileService(tmpDir);
+    const paths = await bootstrapWorkspace(tmpDir);
+    const queue = new LaneQueue();
+    const transcript = new TranscriptService(paths.sessionsDir);
+    const auditlog = new AuditLogService(paths.auditLogPath);
+    const memoryFile = new MemoryFileService(paths, queue);
     const compaction = new CompactionService({
       llm: {
         name: "openai",
@@ -145,7 +154,7 @@ describe("AgentLoop Phase 2 LLM integration", () => {
     const loop = new AgentLoop({
       llm,
       registry: new ToolRegistry(),
-      queue: new LaneQueue(),
+      queue,
       transcript,
       auditlog,
       compaction,

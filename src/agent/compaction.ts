@@ -79,6 +79,7 @@ export interface CompactionDependencies {
 export interface MaybeFlushOptions {
   runId?: string | undefined;
   signal?: AbortSignal | undefined;
+  force?: boolean | undefined;
 }
 
 interface ParsedCompactionOutput {
@@ -139,7 +140,7 @@ export class CompactionService {
       return messages;
     }
 
-    if (estimateTokens(messages) < this.contextLimitTokens * 0.7) {
+    if (!options?.force && estimateTokens(messages) < this.contextLimitTokens * 0.7) {
       return messages;
     }
 

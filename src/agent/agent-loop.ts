@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { AppError } from "../errors/app-error.js";
-import { LLMProvider, LLMResponse } from "../llm/llm.interface.js";
+import { LLMError, LLMProvider, LLMResponse } from "../llm/llm.interface.js";
 import { LaneQueue } from "../queue/lane-queue.js";
 import { redactSecrets } from "../security/redact.js";
 import { IToolRegistry } from "../tools/tool-registry.js";
@@ -449,29 +449,86 @@ export class AgentLoop {
             });
           }
 
-          let response: LLMResponse;
-          try {
-            const promptMessages = this.deps.contextBuilder
-              ? await this.deps.contextBuilder.buildMessages(sessionId, userText, messages, {
-                  ...(activeAllowedTools ? { allowedTools: activeAllowedTools } : {}),
-                  onMemoryRetrieved: (items) => {
-                    this.emit({
-                      type: "memory_retrieved",
-                      sessionId,
-                      runId,
-                      count: items.length,
-                    });
-                  },
-                })
-              : messages;
+          let response: LLMResponse | undefined;
+          let compactedForContextError = false;
+          for (let llmAttempt = 0; llmAttempt < 2; llmAttempt++) {
+            try {
+              let promptMessages = messages;
+              let staticSystemPrefix: string | undefined;
 
-            this.emit({ type: "llm_request", sessionId, runId, iteration });
-            response = await this.deps.llm.generateResponse({
-              messages: promptMessages,
-              tools: this.deps.registry.toDefinitions(activeAllowedTools),
-            });
-          } catch (err: unknown) {
-            this.logger.error("LLM call failed", { sessionId, runId, err });
+              if (this.deps.contextBuilder) {
+                const parts = await this.deps.contextBuilder.buildPromptParts(
+                  sessionId,
+                  userText,
+                  {
+                    ...(activeAllowedTools ? { allowedTools: activeAllowedTools } : {}),
+                    onMemoryRetrieved: (items) => {
+                      this.emit({
+                        type: "memory_retrieved",
+                        sessionId,
+                        runId,
+                        count: items.length,
+                      });
+                    },
+                  }
+                );
+                staticSystemPrefix = parts.staticPrefix;
+                const combinedSystem = parts.dynamicSuffix
+                  ? `${parts.staticPrefix}\n\n${parts.dynamicSuffix}`
+                  : parts.staticPrefix;
+                promptMessages = [
+                  {
+                    sessionId,
+                    role: "system",
+                    trust: "trusted",
+                    content: combinedSystem,
+                  },
+                  ...messages,
+                ];
+              }
+
+              this.emit({ type: "llm_request", sessionId, runId, iteration });
+              response = await this.deps.llm.generateResponse({
+                messages: promptMessages,
+                tools: this.deps.registry.toDefinitions(activeAllowedTools),
+                ...(turnController ? { signal: turnController.signal } : {}),
+                ...(staticSystemPrefix !== undefined ? { staticSystemPrefix } : {}),
+              });
+              break;
+            } catch (err: unknown) {
+              if (
+                err instanceof LLMError &&
+                err.kind === "aborted" &&
+                this.deps.killSwitch?.isActive(sessionId)
+              ) {
+                return await abortByKillSwitch(iteration);
+              }
+              if (
+                err instanceof LLMError &&
+                err.kind === "context_length" &&
+                !compactedForContextError &&
+                this.deps.compaction
+              ) {
+                compactedForContextError = true;
+                messages = await this.deps.compaction.maybeFlush(sessionId, messages, {
+                  runId,
+                  ...(turnController ? { signal: turnController.signal } : {}),
+                  force: true,
+                });
+                continue;
+              }
+              this.logger.error("LLM call failed", { sessionId, runId, err });
+              this.emit({ type: "turn_failed", sessionId, runId, error: "LLM_UNAVAILABLE" });
+              return {
+                success: false,
+                runId,
+                error: "LLM_UNAVAILABLE",
+                iterations: iteration,
+              };
+            }
+          }
+
+          if (!response) {
             this.emit({ type: "turn_failed", sessionId, runId, error: "LLM_UNAVAILABLE" });
             return {
               success: false,
@@ -481,11 +538,14 @@ export class AgentLoop {
             };
           }
 
+          const servedProvider = response.provider ?? this.deps.llm.name;
+          const servedModel = response.model ?? this.deps.modelName ?? this.deps.llm.name;
+
           await this.deps.quota?.record({
             sessionId,
             runId,
-            provider: this.deps.llm.name,
-            model: this.deps.modelName ?? this.deps.llm.name,
+            provider: servedProvider,
+            model: servedModel,
             usage: response.usage,
           });
           turnTokens += response.usage.inputTokens + response.usage.outputTokens;
@@ -494,7 +554,22 @@ export class AgentLoop {
             event: "llm_response",
             sessionId,
             runId,
-            metadata: { iteration, usage: response.usage },
+            metadata: {
+              iteration,
+              usage: response.usage,
+              provider: servedProvider,
+              model: servedModel,
+              ...(response.fallbackFrom !== undefined
+                ? { fallbackFrom: response.fallbackFrom }
+                : {}),
+              ...(response.latencyMs !== undefined ? { latencyMs: response.latencyMs } : {}),
+              ...(response.finishReason !== undefined
+                ? { finishReason: response.finishReason }
+                : {}),
+              ...(response.cachedInputTokens !== undefined
+                ? { cachedInputTokens: response.cachedInputTokens }
+                : {}),
+            },
           });
           this.emit({
             type: "llm_usage",
