@@ -73,4 +73,39 @@ describe("ContextBuilder & Milestone 3 (Hybrid Memory Recall)", () => {
     const savedHistory = await new TranscriptService(paths.sessionsDir).read("s_mem");
     expect(savedHistory.map((m) => m.role)).toEqual(["user", "assistant"]);
   });
+
+  it("formats recalled memories with [source | date | trust] tags, reflects activeAllowedTools, and bounds memory size", async () => {
+    for (let i = 0; i < 6; i++) {
+      const fact = await memoryFile.addFact({
+        text: `TypeScript fact ${i}: ${"x".repeat(300)}`,
+        category: "preference",
+        importance: 8,
+      });
+      sqliteIndex.upsertFact(fact, "MEMORY.md");
+    }
+
+    const retrieved: number[] = [];
+    const builder = new ContextBuilder(memoryFile, sqliteIndex);
+    const msgs = await builder.buildMessages("s_ctx", "TypeScript", [], {
+      allowedTools: new Set(["read_file", "get_current_time"]),
+      maxMemoryChars: 800,
+      onMemoryRetrieved: (items) => retrieved.push(items.length),
+    });
+
+    const systemContent = msgs[0]?.content ?? "";
+    expect(systemContent).toContain("[ACTIVE TOOLS]");
+    expect(systemContent).toContain("read_file");
+    expect(systemContent).toContain("get_current_time");
+    expect(systemContent).not.toContain("delete_file");
+    expect(systemContent).toMatch(/\[MEMORY\.md \| [^|\]]+ \| trusted\]/);
+    expect(retrieved[0]).toBeGreaterThan(0);
+
+    const parts = await builder.buildPromptParts("s_ctx", "TypeScript", {
+      allowedTools: new Set(["read_file"]),
+      maxMemoryChars: 800,
+    });
+    expect(parts.staticPrefix).toContain("[SOUL]");
+    expect(parts.dynamicSuffix).toContain("[RELEVANT MEMORIES]");
+    expect(parts.dynamicSuffix.length).toBeLessThan(1500);
+  });
 });

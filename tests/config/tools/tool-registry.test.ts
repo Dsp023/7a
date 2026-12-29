@@ -40,4 +40,48 @@ describe("ToolRegistry & get_current_time", () => {
     expect(info.memory.usedPercent).toBeGreaterThanOrEqual(0);
     expect(info.cpuCount).toBeGreaterThan(0);
   });
+
+  it("rejects duplicate tool registration unless override is true", () => {
+    const registry = new ToolRegistry();
+    registry.register(get_current_time);
+
+    expect(() => registry.register(get_current_time)).toThrow(/already registered/i);
+    expect(() => registry.register(get_current_time, { override: true })).not.toThrow();
+  });
+
+  it("supports unregister, setEnabled, and source metadata", () => {
+    const registry = new ToolRegistry();
+    registry.register({
+      ...get_current_time,
+      name: "mcp_ping",
+      source: "mcp",
+    });
+
+    expect(registry.get("mcp_ping")?.source).toBe("mcp");
+    expect(registry.isEnabled("mcp_ping")).toBe(true);
+
+    registry.setEnabled("mcp_ping", false);
+    expect(registry.has("mcp_ping")).toBe(true);
+    expect(registry.isEnabled("mcp_ping")).toBe(false);
+    expect(registry.get("mcp_ping")).toBeUndefined();
+    expect(registry.list()).toHaveLength(0);
+    expect(registry.toDefinitions()).toHaveLength(0);
+
+    registry.setEnabled("mcp_ping", true);
+    expect(registry.isEnabled("mcp_ping")).toBe(true);
+    expect(registry.list()).toHaveLength(1);
+
+    expect(registry.unregister("mcp_ping")).toBe(true);
+    expect(registry.unregister("mcp_ping")).toBe(false);
+    expect(registry.has("mcp_ping")).toBe(false);
+  });
+
+  it("caches generated JSON schemas across toDefinitions calls", () => {
+    const registry = new ToolRegistry();
+    registry.register(get_current_time);
+
+    const first = registry.toDefinitions();
+    const second = registry.toDefinitions();
+    expect(first[0]?.parameters).toBe(second[0]?.parameters);
+  });
 });
