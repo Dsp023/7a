@@ -30,7 +30,7 @@ import { createWindowsTools } from "./tools/computer/windows.tool.js";
 import { createFilesystemTools } from "./tools/filesystem/filesystem.tools.js";
 import { createWebTools } from "./tools/web/web.tools.js";
 import { createShellTool } from "./tools/computer/shell.tool.js";
-import { createProcessTools } from "./tools/computer/process-manager.tool.js";
+import { createProcessTools, BackgroundProcessManager } from "./tools/computer/process-manager.tool.js";
 import { createCodeAstTool } from "./tools/code/code-ast.tool.js";
 import { createPlanTool } from "./tools/builtins/plan.tool.js";
 import { normalizeAllowedRoots } from "./tools/filesystem/path-guard.js";
@@ -38,7 +38,9 @@ import { seedStarterSkillsIfEmpty } from "./skills/starter-skills.js";
 import { KillSwitch } from "./security/kill-switch.js";
 import { ConfirmationService } from "./security/confirmation.js";
 import { PermissionService } from "./security/permissions.js";
-import { BudgetService } from "./workspace/budget.js";
+import { QuotaService } from "./workspace/budget.js";
+import { createRedactedLogger } from "./observability/logger.js";
+import { createRequire } from "node:module";
 import { SkillLockService } from "./skills/skill-lock.js";
 import { SkillLoader } from "./skills/skill-loader.js";
 import { createLoadSkillTool } from "./tools/skills/load-skill.tool.js";
@@ -67,6 +69,9 @@ import {
   suggestCommand,
 } from "./cli/commands.js";
 
+const require = createRequire(import.meta.url);
+const pkg = require("../package.json") as { version: string };
+
 function extractGlobalFlags(argv: string[]): { profile?: string; rest: string[] } {
   const rest: string[] = [];
   let profile: string | undefined;
@@ -90,7 +95,7 @@ function printUsage(unknownCommand?: string): void {
 
   console.log();
   console.log(
-    `${tui.white(tui.bold("◆ 7A"))} ${tui.gray("v0.1.0 — Local-First Personal AI Agent CLI")}`
+    `${tui.white(tui.bold("◆ 7A"))} ${tui.gray(`v${pkg.version} — Local-First Personal AI Agent CLI`)}`
   );
   console.log(tui.hairline("─".repeat(78)));
 
@@ -106,7 +111,7 @@ function printUsage(unknownCommand?: string): void {
   console.log(
     renderBox("Setup & Configuration", [
       cmdRow("7a launch [--baseline]", "Easy interactive setup wizard"),
-      cmdRow("7a configure [--section <name>]", "Configure model, gateway, budget, security, telegram"),
+      cmdRow("7a configure [--section <name>]", "Configure model, gateway, quota, security, telegram"),
       cmdRow("7a config get | set <path> <value>", "Inspect or update ~/.7a/7a.json"),
       cmdRow("7a models list | set <provider/model>", "Manage Claude, GPT, Gemini, OpenRouter, Groq, Ollama"),
       cmdRow("7a doctor", "Verify config, API keys, Ollama & SQLite health"),
@@ -119,14 +124,14 @@ function printUsage(unknownCommand?: string): void {
       [
         cmdRow("7a gateway [start|status]", "Start or check the 127.0.0.1 WebSocket daemon"),
         cmdRow('7a chat [-q "<query>"] [-s <session>]', "Interactive TUI chat or one-shot query"),
-        cmdRow("7a status [--json]", "Overview of gateway, models, memory, and spend"),
+        cmdRow("7a status [--json]", "Overview of gateway, models, memory, and quota"),
         cmdRow("7a sessions [list|show <id>]", "Inspect conversation transcripts"),
         cmdRow("7a memory [status|search <q>|index]", "Query or rebuild MEMORY.md + index.sqlite"),
         cmdRow("7a skills [list|info|approve <name>]", "Inspect or SHA-256 pin workspace skills"),
         cmdRow("7a cron [list|add|remove]", "Manage scheduled autonomous agent prompts"),
         cmdRow("7a telegram [setup|allow <id>|status]", "Control 7A from your phone via Telegram"),
         cmdRow("7a logs [--tail <n>]", "Inspect recent redacted audit.jsonl entries"),
-        cmdRow("7a stats [YYYY-MM-DD|all]", "Show turns, tools, tokens, and INR spend"),
+        cmdRow("7a stats [YYYY-MM-DD|all]", "Show turns, tools, tokens, and requests"),
       ],
       "Global Flag: --profile <name> (-p <name>) isolates state to ~/.7a-<name>"
     )
@@ -256,8 +261,8 @@ async function main(): Promise<void> {
     const killSwitch = new KillSwitch();
     const confirmation = new ConfirmationService({ timeoutMs: 60_000 });
     const permissions = new PermissionService(confirmation, config.security.permissionMode);
-    const budget = new BudgetService(paths.usageLogPath, config.budget.monthlyBudgetInr);
-    await budget.loadCurrentMonthSpend();
+    const quota = new QuotaService(paths.usageLogPath, config.quota);
+    await quota.loadToday();
 
     let agentRef: AgentLoop | null = null;
     const cron = new CronService(path.join(paths.workspaceDir, "schedules.json"), async (job) => {
@@ -276,8 +281,15 @@ async function main(): Promise<void> {
     for (const t of createWebTools()) registry.register(t);
     for (const t of createFilesystemTools(allowedRoots)) registry.register(t);
     registry.register(createCodeAstTool(allowedRoots));
-    registry.register(createShellTool(allowedRoots));
-    const processTools = createProcessTools(allowedRoots);
+    registry.register(
+      createShellTool(allowedRoots, undefined, {
+        envAllowlist: config.security.shellEnvAllowlist,
+      })
+    );
+    const processTools = createProcessTools(
+      allowedRoots,
+      new BackgroundProcessManager({ envAllowlist: config.security.shellEnvAllowlist })
+    );
     for (const t of processTools.tools) registry.register(t);
     registry.register(createLoadSkillTool(skillLoader));
 
@@ -291,6 +303,7 @@ async function main(): Promise<void> {
       auditlog,
     });
 
+    const logger = createRedactedLogger();
     const agent = new AgentLoop({
       llm,
       registry,
@@ -300,8 +313,9 @@ async function main(): Promise<void> {
       contextBuilder,
       killSwitch,
       permissions,
-      budget,
+      quota,
       compaction,
+      logger,
       modelName: primaryParsed.model,
       maxIterations: config.agent.maxIterations,
       dryRun: config.security.dryRun,
@@ -386,11 +400,8 @@ async function main(): Promise<void> {
         value: `${config.security.permissionMode === "trusted" ? tui.green("trusted") : tui.amber("standard")}${config.security.dryRun ? tui.red(" (dry-run)") : ""}`,
       },
       {
-        label: "Budget",
-        value:
-          config.budget.monthlyBudgetInr !== null
-            ? tui.white(`₹${config.budget.monthlyBudgetInr.toFixed(2)}/mo`)
-            : tui.gray("unlimited"),
+        label: "Quota",
+        value: `${tui.white(config.quota.dailyMaxTokens !== null ? `${config.quota.dailyMaxTokens} tok/day` : "unlimited tok/day")} · ${tui.white(config.quota.dailyMaxRequests !== null ? `${config.quota.dailyMaxRequests} req/day` : "unlimited req/day")}`,
       },
       {
         label: "Capabilities",

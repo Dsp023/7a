@@ -5,6 +5,7 @@ export interface ToolExecutionContext {
     readonly runId: string;
     readonly depth: number;
     readonly activeAllowedTools?: Set<string> | undefined;
+    readonly signal?: AbortSignal | undefined;
 }
 
 export interface Tool {

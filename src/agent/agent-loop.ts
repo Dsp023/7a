@@ -9,9 +9,10 @@ import { TranscriptMessage, TranscriptService } from "../workspace/transcript.js
 import { RepeatDetector } from "./repeat-detector.js";
 import { ContextBuilder } from "./context-builder.js";
 import { KillSwitch } from "../security/kill-switch.js";
-import { PermissionService } from "../security/permissions.js";
-import { BudgetService } from "../workspace/budget.js";
+import { PermissionPolicy } from "../security/permissions.js";
+import { QuotaGuard } from "../workspace/budget.js";
 import { CompactionService } from "./compaction.js";
+import { createNoopLogger, Logger } from "../observability/logger.js";
 
 function wrapUntrusted(value: unknown): string {
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
@@ -71,9 +72,10 @@ export interface AgentDependencies {
   transcript: TranscriptService;
   auditlog: AuditLogService;
   killSwitch?: KillSwitch;
-  permissions?: PermissionService;
-  budget?: BudgetService;
+  permissions?: PermissionPolicy;
+  quota?: QuotaGuard;
   compaction?: CompactionService;
+  logger?: Logger;
   modelName?: string;
   maxIterations?: number;
   dryRun?: boolean;
@@ -106,10 +108,12 @@ export async function executeWithTimeout<T>(
 export class AgentLoop {
   private readonly maxIterations: number;
   private readonly dryRun: boolean;
+  private readonly logger: Logger;
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   constructor(private readonly deps: AgentDependencies) {
     this.maxIterations = deps.maxIterations ?? 25;
     this.dryRun = deps.dryRun ?? false;
+    this.logger = deps.logger ?? createNoopLogger();
   }
 
   addEventListener(listener: (event: AgentEvent) => void): () => void {
@@ -135,6 +139,8 @@ export class AgentLoop {
     depth = 0
   ): Promise<AgentRunResult> {
     return this.deps.queue.enqueue(`session:${sessionId}`, async () => {
+      const turnController = this.deps.killSwitch?.startTurn(sessionId);
+      try {
       const runId = `run_${crypto.randomUUID().slice(0, 8)}`;
       let messages = await this.deps.transcript.read(sessionId);
       const userMsg: TranscriptMessage = {
@@ -195,12 +201,12 @@ export class AgentLoop {
           };
         }
 
-        if (this.deps.budget?.isBudgetExceeded()) {
-          this.emit({ type: "turn_failed", sessionId, runId, error: "BUDGET_EXCEEDED" });
+        if (this.deps.quota?.isDailyExceeded()) {
+          this.emit({ type: "turn_failed", sessionId, runId, error: "QUOTA_EXCEEDED" });
           return {
             success: false,
             runId,
-            error: "BUDGET_EXCEEDED",
+            error: "QUOTA_EXCEEDED",
             iterations: iteration,
           };
         }
@@ -219,18 +225,17 @@ export class AgentLoop {
             messages: promptMessages,
             tools: this.deps.registry.toDefinitions(activeAllowedTools),
           });
-                }
-        catch (err: unknown) {
-        console.error("[AgentLoop] LLM call failed:", redactSecrets(err));
-        this.emit({ type: "turn_failed", sessionId, runId, error: "LLM_UNAVAILABLE" });
-        return {
-          success: false,
-          runId,
-          error: "LLM_UNAVAILABLE",
-          iterations: iteration,
-        };
-      }
-        await this.deps.budget?.record({
+        } catch (err: unknown) {
+          this.logger.error("LLM call failed", { sessionId, runId, err });
+          this.emit({ type: "turn_failed", sessionId, runId, error: "LLM_UNAVAILABLE" });
+          return {
+            success: false,
+            runId,
+            error: "LLM_UNAVAILABLE",
+            iterations: iteration,
+          };
+        }
+        await this.deps.quota?.record({
           sessionId,
           runId,
           provider: this.deps.llm.name,
@@ -360,6 +365,7 @@ export class AgentLoop {
                   runId,
                   depth,
                   activeAllowedTools,
+                  ...(turnController ? { signal: turnController.signal } : {}),
                 }),
               tool.timeoutMs
             );
@@ -438,9 +444,6 @@ export class AgentLoop {
         }
       }
 
-
-
-
       this.emit({ type: "turn_failed", sessionId, runId, error: "MAX_ITERATIONS_REACHED" });
       return {
         success: false,
@@ -448,6 +451,9 @@ export class AgentLoop {
         error: "MAX_ITERATIONS_REACHED",
         iterations: this.maxIterations,
       };
+      } finally {
+        this.deps.killSwitch?.endTurn(sessionId);
+      }
     });
   }
-}   
+}

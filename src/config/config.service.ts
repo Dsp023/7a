@@ -122,21 +122,31 @@ export const SevenAConfigSchema = z.object({
       port: z.coerce.number().int().min(1).max(65535).default(7171),
     })
     .default({ host: "127.0.0.1", port: 7171 }),
-  budget: z
+  quota: z
     .object({
-      monthlyBudgetInr: z.number().nonnegative().nullable().default(null),
-    })
-    .default({ monthlyBudgetInr: null }),
-  security: z
-    .object({
-      permissionMode: z.enum(["standard", "trusted"]).default("trusted"),
-      dryRun: z.boolean().default(false),
-      allowedPaths: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_PATHS),
+      dailyMaxTokens: z.number().int().positive().nullable().default(200_000),
+      dailyMaxRequests: z.number().int().positive().nullable().default(500),
+      perTurnMaxTokens: z.number().int().positive().nullable().default(50_000),
+      perTurnMaxSteps: z.number().int().positive().nullable().default(25),
     })
     .default({
-      permissionMode: "trusted",
+      dailyMaxTokens: 200_000,
+      dailyMaxRequests: 500,
+      perTurnMaxTokens: 50_000,
+      perTurnMaxSteps: 25,
+    }),
+  security: z
+    .object({
+      permissionMode: z.enum(["standard", "trusted"]).default("standard"),
+      dryRun: z.boolean().default(false),
+      allowedPaths: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_PATHS),
+      shellEnvAllowlist: z.array(z.string().min(1)).default([]),
+    })
+    .default({
+      permissionMode: "standard",
       dryRun: false,
       allowedPaths: DEFAULT_ALLOWED_PATHS,
+      shellEnvAllowlist: [],
     }),
   channels: z
     .object({

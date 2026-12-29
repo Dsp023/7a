@@ -9,18 +9,40 @@ export interface PermissionContext {
   untrustedContentSeen: boolean;
 }
 
+export interface PermissionPolicy {
+  check(tool: Tool, args: unknown, ctx: PermissionContext): Promise<void>;
+}
+
 /**
  * Deterministic application-level permission gate and untrusted-content
  * memory-write guard. The LLM never decides whether an action is safe.
  */
-export class PermissionService {
+export class PermissionService implements PermissionPolicy {
   private readonly mode: PermissionMode;
+  private readonly sessionGrants = new Map<string, Set<string>>();
 
   constructor(
     private readonly confirmation?: ConfirmationService,
     mode: PermissionMode = "standard"
   ) {
     this.mode = mode;
+  }
+
+  grantSessionTool(sessionId: string, toolName: string): void {
+    let grants = this.sessionGrants.get(sessionId);
+    if (!grants) {
+      grants = new Set<string>();
+      this.sessionGrants.set(sessionId, grants);
+    }
+    grants.add(toolName);
+  }
+
+  hasSessionGrant(sessionId: string, toolName: string): boolean {
+    return this.sessionGrants.get(sessionId)?.has(toolName) ?? false;
+  }
+
+  revokeSessionGrants(sessionId: string): void {
+    this.sessionGrants.delete(sessionId);
   }
 
   async check(
@@ -41,7 +63,9 @@ export class PermissionService {
     );
     const requiresLevelConfirmation =
       tool.permission === "HIGH" ||
-      (tool.permission === "MEDIUM" && this.mode !== "trusted");
+      (tool.permission === "MEDIUM" &&
+        this.mode !== "trusted" &&
+        !this.hasSessionGrant(ctx.sessionId, tool.name));
 
     if (!requiresMemoryGuard && !requiresLevelConfirmation) {
       return;

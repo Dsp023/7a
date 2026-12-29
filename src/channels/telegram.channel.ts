@@ -353,7 +353,7 @@ export class TelegramChannel implements ChannelAdapter {
     await this.callTelegramApi("sendChatAction", { chat_id: chatId, action: "typing" }).catch(
       () => undefined
     );
-    this.options.onLog?.(`Telegram message from ${userId} (${text.slice(0, 48)})`);
+    this.options.onLog?.(`Telegram message from ${userId} (length=${text.length})`);
     this.ws?.send(JSON.stringify({ type: "message", sessionId, text }));
   }
 
@@ -402,9 +402,11 @@ export class TelegramChannel implements ChannelAdapter {
         if (!this.running || (err instanceof Error && err.name === "AbortError")) {
           break;
         }
-        this.options.onLog?.(
-          `Telegram poll warning: ${err instanceof Error ? err.message : String(err)}`
-        );
+        const rawErr = err instanceof Error ? err.message : String(err);
+        const stripped = this.options.botToken
+          ? rawErr.split(this.options.botToken).join("[REDACTED]")
+          : rawErr;
+        this.options.onLog?.(`Telegram poll warning: ${String(redactSecrets(stripped))}`);
         await new Promise((r) => setTimeout(r, 2_000));
       }
     }

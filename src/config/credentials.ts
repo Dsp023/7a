@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { AppError } from "../errors/app-error.js";
 import { atomicWrite } from "../workspace/memory-file.js";
 import { PROVIDER_IDS, ProviderId } from "./config.service.js";
 
@@ -28,17 +29,33 @@ export class CredentialsService {
   constructor(private readonly credentialsPath: string) {}
 
   async readAll(): Promise<CredentialsMap> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(this.credentialsPath, "utf-8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as CredentialsMap;
-      }
-      return {};
+      raw = await fs.readFile(this.credentialsPath, "utf-8");
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
-      return {};
+      throw err;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new AppError(
+        "Credentials vault is corrupt or unreadable; refusing to overwrite.",
+        500,
+        "INTERNAL_ERROR"
+      );
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AppError(
+        "Credentials vault is corrupt or unreadable; refusing to overwrite.",
+        500,
+        "INTERNAL_ERROR"
+      );
+    }
+    return parsed as CredentialsMap;
   }
 
   async getApiKey(provider: ProviderId): Promise<string | undefined> {

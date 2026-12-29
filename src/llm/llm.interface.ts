@@ -5,6 +5,7 @@ import { TranscriptMessage, ToolCall } from "../workspace/transcript.js";
 export interface TokenUsage{
     inputTokens: number;
     outputTokens: number;
+    cachedInputTokens?: number | undefined;
 }
 export type LLMResponse =
 | {

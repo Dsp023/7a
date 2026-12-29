@@ -2,9 +2,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { StringValidation } from "zod/v3";
-import { custom } from "zod";
-import { pt } from "zod/locales";
 
 export interface WorkspacePaths{
     rootDir: string;
