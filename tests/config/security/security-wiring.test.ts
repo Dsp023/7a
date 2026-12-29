@@ -17,7 +17,7 @@ import { createMemoryTools } from "../../../src/tools/memory/memory.tools.js";
 import { Tool } from "../../../src/tools/tool.interface.js";
 import { ToolRegistry } from "../../../src/tools/tool-registry.js";
 import { AuditLogService } from "../../../src/workspace/audit-log.js";
-import { BudgetService } from "../../../src/workspace/budget.js";
+import { QuotaService } from "../../../src/workspace/budget.js";
 import { MemoryFileService } from "../../../src/workspace/memory-file.js";
 import { SqliteIndexService } from "../../../src/workspace/sqlite-index.js";
 import { TranscriptService } from "../../../src/workspace/transcript.js";
@@ -205,7 +205,7 @@ describe("Phase 6 Security Wiring & Milestone 5", () => {
     }
   });
 
-  it("halts immediately on active KillSwitch or exceeded BudgetService cap", async () => {
+  it("halts immediately on active KillSwitch or exceeded QuotaService cap", async () => {
     const queue = new LaneQueue();
     const transcript = new TranscriptService(paths.sessionsDir);
     const auditlog = new AuditLogService(paths.auditLogPath);
@@ -228,25 +228,25 @@ describe("Phase 6 Security Wiring & Milestone 5", () => {
     expect(killRes.success).toBe(false);
     expect(killRes.error).toBe("STOPPED_BY_KILL_SWITCH");
 
-    const budget = new BudgetService(paths.usageLogPath, 10);
-    await budget.record({
+    const quota = new QuotaService(paths.usageLogPath, { dailyMaxTokens: 500 });
+    await quota.record({
       sessionId: "s_bud",
       runId: "r_0",
       provider: "gemini",
       model: "gemini-2.5-flash",
-      usage: { inputTokens: 1_000_000, outputTokens: 0 },
+      usage: { inputTokens: 600, outputTokens: 0 },
     });
 
-    const budgetedAgent = new AgentLoop({
+    const quotaAgent = new AgentLoop({
       llm,
       registry: new ToolRegistry(),
       queue,
       transcript,
       auditlog,
-      budget,
+      quota,
     });
-    const budRes = await budgetedAgent.runTurn("s_bud", "Hello");
-    expect(budRes.success).toBe(false);
-    expect(budRes.error).toBe("BUDGET_EXCEEDED");
+    const quotaRes = await quotaAgent.runTurn("s_bud", "Hello");
+    expect(quotaRes.success).toBe(false);
+    expect(quotaRes.error).toBe("QUOTA_EXCEEDED");
   });
 });

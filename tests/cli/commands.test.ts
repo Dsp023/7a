@@ -126,7 +126,10 @@ describe("7A Terminal CLI Commands (7a launch suite)", () => {
 
     expect(migrated.agent.model.primary).toBe("gemini/gemini-2.5-flash");
     expect(migrated.gateway.port).toBe(7272);
-    expect(migrated.budget.monthlyBudgetInr).toBe(200);
+    expect("budget" in migrated).toBe(false);
+    expect(migrated.quota.dailyMaxTokens).toBeGreaterThan(0);
+    expect(migrated.quota.perTurnMaxTokens).toBeGreaterThan(0);
+    expect(migrated.quota.perTurnMaxSteps).toBeGreaterThan(0);
     expect(await ctx.credentials.getApiKey("gemini")).toBe("AIzaMigratedKey1234");
   });
 

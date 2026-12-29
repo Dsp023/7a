@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigService, parseModelRef } from "../../src/config/config.service.js";
 import { CredentialsService, maskSecret } from "../../src/config/credentials.js";
+import { AppError } from "../../src/errors/app-error.js";
 
 describe("ConfigService & CredentialsService", () => {
   let tmpDir: string;
@@ -38,6 +39,10 @@ describe("ConfigService & CredentialsService", () => {
     const defaults = await service.load();
     expect(defaults.agent.model.primary).toBe("gemini/gemini-2.5-flash");
     expect(defaults.gateway.port).toBe(7171);
+    expect(defaults.security.permissionMode).toBe("standard");
+    expect(defaults.security.shellEnvAllowlist).toEqual([]);
+    expect(defaults.quota).toBeDefined();
+    expect("budget" in defaults).toBe(false);
 
     await service.setValue("agent.model.primary", "openai/gpt-4o");
     await service.setValue("gateway.port", "8080");
@@ -68,5 +73,18 @@ describe("ConfigService & CredentialsService", () => {
       source: "vault",
       masked: "sk-a...3456",
     });
+  });
+
+  it("CredentialsService throws AppError on corrupt or non-object JSON without wiping the file", async () => {
+    const credPath = path.join(tmpDir, "credentials.json");
+    const creds = new CredentialsService(credPath);
+
+    await fs.writeFile(credPath, "{corrupt json", "utf-8");
+    await expect(creds.getApiKey("anthropic")).rejects.toBeInstanceOf(AppError);
+    await expect(creds.setApiKey("openai", "sk-new")).rejects.toBeInstanceOf(AppError);
+    expect(await fs.readFile(credPath, "utf-8")).toBe("{corrupt json");
+
+    await fs.writeFile(credPath, '["not", "an", "object"]', "utf-8");
+    await expect(creds.getApiKey("anthropic")).rejects.toBeInstanceOf(AppError);
   });
 });
