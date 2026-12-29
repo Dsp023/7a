@@ -78,7 +78,9 @@ describe("Multi-Provider Adapters (Claude, GPT/OpenRouter/Ollama) & Fallback", (
     expect((init?.headers as Record<string, string>)["x-api-key"]).toBe("sk-ant-test123");
 
     const sent = JSON.parse(init?.body as string);
-    expect(sent.system).toBe("You are 7A.");
+    expect(sent.system).toEqual([
+      { type: "text", text: "You are 7A.", cache_control: { type: "ephemeral" } },
+    ]);
     // Both consecutive tool_results merged into one role:"user" turn
     expect(sent.messages[2].role).toBe("user");
     expect(sent.messages[2].content).toHaveLength(2);
@@ -116,12 +118,15 @@ describe("Multi-Provider Adapters (Claude, GPT/OpenRouter/Ollama) & Fallback", (
       messages: [{ sessionId: "s1", role: "user", content: "Open Chrome" }],
     });
 
-    expect(res).toEqual({
+    expect(res).toMatchObject({
       type: "tool_calls",
       content: "",
       calls: [{ id: "call_openai_1", name: "open_app", arguments: { app: "chrome" } }],
       usage: { inputTokens: 30, outputTokens: 12 },
+      provider: "openai",
+      model: "gpt-4o",
     });
+    expect(typeof res.latencyMs).toBe("number");
   });
 
   it("FallbackLLMProvider fails over automatically from primary to secondary provider", async () => {

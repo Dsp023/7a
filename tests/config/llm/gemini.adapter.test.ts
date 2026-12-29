@@ -120,24 +120,27 @@ describe('GeminiAdapter', () => {
       messages: [{ sessionId: 's1', role: 'user', content: 'Hi' }],
     });
 
-    expect(res).toEqual({
+    expect(res).toMatchObject({
       type: 'final',
       content: 'Hello! How can I help?',
       usage: { inputTokens: 42, outputTokens: 11 },
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
     });
+    expect(typeof res.latencyMs).toBe('number');
   });
 
-  it('4. throws AppError on HTTP 401 and 500 responses', async () => {
+  it('4. throws LLMError (extending AppError) on HTTP 401 and 500 responses', async () => {
     const mockFetch = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ error: 'unauthorized' }, 401))
       .mockResolvedValueOnce(jsonResponse({ error: 'server error' }, 500));
 
-    const adapter = new GeminiAdapter({ apiKey: 'AIzaFakeKey123', fetchFn: mockFetch });
+    const adapter = new GeminiAdapter({ apiKey: 'AIzaFakeKey123', fetchFn: mockFetch, maxRetries: 0 });
     const payload = { messages: [{ sessionId: 's1', role: 'user' as const, content: 'Hi' }] };
 
     await expect(adapter.generateResponse(payload)).rejects.toSatisfy(
-      (err: unknown) => err instanceof AppError && err.statusCode === 400
+      (err: unknown) => err instanceof AppError && err.statusCode === 401 && err.code === 'UNAUTHORIZED'
     );
 
     await expect(adapter.generateResponse(payload)).rejects.toSatisfy(
