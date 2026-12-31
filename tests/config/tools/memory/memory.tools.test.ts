@@ -91,4 +91,45 @@ describe("Memory Tools Integration Lifecycle", () => {
     expect(postForgetSearchRes.success).toBe(true);
     expect(postForgetSearchRes.results).toEqual([]);
   });
+
+  it("queues and retries failed SQLite index writes via serialized reconciliation queue", async () => {
+    let failNextUpsert = true;
+    const origUpsert = sqliteIndex.upsertFact.bind(sqliteIndex);
+    sqliteIndex.upsertFact = ((fact, source, embedding, opts) => {
+      if (failNextUpsert) {
+        failNextUpsert = false;
+        throw new Error("SQLITE_BUSY");
+      }
+      return origUpsert(fact, source, embedding, opts);
+    }) as typeof sqliteIndex.upsertFact;
+
+    const remember = createMemoryTools(memoryFile, sqliteIndex).find(
+      (t) => t.name === "remember"
+    )!;
+    const search = createMemoryTools(memoryFile, sqliteIndex).find(
+      (t) => t.name === "search_memory"
+    )!;
+
+    const first = (await remember.execute({
+      text: "User works on distributed systems",
+      category: "work",
+      importance: 8,
+    })) as { success: boolean; indexPending?: boolean; fact: MemoryFact };
+    expect(first.success).toBe(true);
+    expect(first.indexPending).toBe(true);
+    expect(await memoryFile.listFacts()).toHaveLength(1);
+
+    // Subsequent write drains the queued retry automatically
+    await remember.execute({
+      text: "User uses Vitest",
+      category: "testing",
+      importance: 7,
+    });
+
+    const found = (await search.execute({ query: "distributed" })) as {
+      success: boolean;
+      results: IndexedSearchResult[];
+    };
+    expect(found.results[0]?.ref).toBe(first.fact.id);
+  });
 });

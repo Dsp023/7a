@@ -153,4 +153,56 @@ describe("KillSwitch & QuotaService", () => {
     expect(snap.totalRequests).toBe(12);
     expect(snap.totalTokens).toBe(180);
   });
+
+  it("QuotaService persists purpose/fallbackFrom and aggregates UTC monthly usage with zero currency fields", async () => {
+    const quota = new QuotaService(usagePath);
+    expect(quota.utcMonth(new Date("2026-12-31T23:59:59Z"))).toBe("2026-12");
+
+    const entry1 = await quota.record({
+      sessionId: "s_m1",
+      runId: "r_m1",
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      purpose: "chat",
+      usage: { inputTokens: 300, outputTokens: 100, cachedInputTokens: 50 },
+      day: "2026-12-01",
+    });
+    const entry2 = await quota.record({
+      sessionId: "s_m1",
+      runId: "r_m2",
+      provider: "anthropic",
+      model: "claude-3-7-sonnet-latest",
+      purpose: "fallback",
+      fallbackFrom: "gemini/gemini-2.5-flash",
+      usage: { inputTokens: 200, outputTokens: 50 },
+      day: "2026-12-31",
+    });
+    await quota.record({
+      sessionId: "s_m1",
+      runId: "r_prev",
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      purpose: "chat",
+      usage: { inputTokens: 999, outputTokens: 999 },
+      day: "2026-11-30",
+    });
+
+    expect(entry1.purpose).toBe("chat");
+    expect(entry2.purpose).toBe("fallback");
+    expect(entry2.fallbackFrom).toBe("gemini/gemini-2.5-flash");
+    expect("costInr" in entry1).toBe(false);
+    expect("costInr" in entry2).toBe(false);
+
+    const reloaded = new QuotaService(usagePath);
+    const monthSnap = await reloaded.loadMonth("2026-12");
+    expect(monthSnap.month).toBe("2026-12");
+    expect(monthSnap.totalInputTokens).toBe(500);
+    expect(monthSnap.totalOutputTokens).toBe(150);
+    expect(monthSnap.totalCachedInputTokens).toBe(50);
+    expect(monthSnap.totalTokens).toBe(650);
+    expect(monthSnap.totalRequests).toBe(2);
+    expect(monthSnap.byProvider.gemini?.totalTokens).toBe(400);
+    expect(monthSnap.byProvider.anthropic?.totalTokens).toBe(250);
+    expect(JSON.stringify(monthSnap)).not.toMatch(/inr|₹|cost/i);
+  });
 });

@@ -1,5 +1,8 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { SqliteIndexService } from "../../../src/workspace/sqlite-index.js";
+import { cosineSimilarity, SqliteIndexService } from "../../../src/workspace/sqlite-index.js";
 import type { MemoryFact } from "../../../src/workspace/memory-file.js";
 describe('SqliteIndexService', () => {
   let indexService: SqliteIndexService;
@@ -105,5 +108,111 @@ describe('SqliteIndexService', () => {
     expect(results).toHaveLength(1);
     expect(results[0]?.ref).toBe('fact-3');
     expect(results[0]?.text).toBe('Project 7A uses SQLite');
+  });
+
+  it('creates DB directory with 0o700 mode on POSIX and sets busy_timeout = 5000', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), '7a-sqlite-hardening-'));
+    const dbDir = path.join(tmpDir, 'private-db');
+    const dbPath = path.join(dbDir, 'index.sqlite');
+    const svc = new SqliteIndexService(dbPath);
+    try {
+      expect(svc.getBusyTimeout()).toBe(5000);
+      if (process.platform !== 'win32') {
+        const stat = await fs.stat(dbDir);
+        expect(stat.mode & 0o777).toBe(0o700);
+      }
+    } finally {
+      svc.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tokenizes Unicode terms safely in FTS5 queries', () => {
+    indexService.upsertFact({
+      id: 'u-1',
+      category: 'preference',
+      date: '2026-12-05',
+      text: 'Favorite café in München serves naïve crème',
+      source: 'explicit',
+      importance: 7,
+    });
+
+    const results = indexService.search('café München');
+    expect(results).toHaveLength(1);
+    expect(results[0]?.ref).toBe('u-1');
+  });
+
+  it('refuses mismatched embedding dimensions and models instead of truncating', () => {
+    expect(cosineSimilarity(new Float32Array([1, 0]), new Float32Array([1, 0, 0]))).toBe(0);
+
+    indexService.upsertFact(
+      sampleFacts[0]!,
+      'MEMORY.md',
+      [1, 0, 0],
+      { embeddingModel: 'model-a' }
+    );
+    indexService.upsertFact(
+      sampleFacts[1]!,
+      'NOTES.md',
+      [0.9, 0.1, 0],
+      { embeddingModel: 'model-b' }
+    );
+
+    // Wrong dimension returns no vector hits (no truncation)
+    expect(indexService.searchHybrid('zzz_nomatch', [1, 0], 5)).toEqual([]);
+
+    // Matching model returns only model-a fact
+    const modelA = indexService.searchHybrid('zzz_nomatch', [1, 0, 0], 5, {
+      embeddingModel: 'model-a',
+    });
+    expect(modelA.map((r) => r.ref)).toEqual(['fact-1']);
+
+    // Source filter restricts results
+    const notesOnly = indexService.searchHybrid('zzz_nomatch', [1, 0, 0], 5, {
+      source: 'NOTES.md',
+    });
+    expect(notesOnly.map((r) => r.ref)).toEqual(['fact-2']);
+  });
+
+  it('preserves embeddings on rebuildFromFacts when content is unchanged', () => {
+    indexService.upsertFact(sampleFacts[0]!, 'MEMORY.md', [1, 0, 0], {
+      embeddingModel: 'model-a',
+    });
+    indexService.upsertFact(
+      { ...sampleFacts[1]!, text: 'Old text' },
+      'MEMORY.md',
+      [0, 1, 0],
+      { embeddingModel: 'model-a' }
+    );
+
+    indexService.rebuildFromFacts([sampleFacts[0]!, sampleFacts[1]!]);
+
+    const hits = indexService.searchHybrid('zzz_nomatch', [1, 0, 0], 5, {
+      embeddingModel: 'model-a',
+    });
+    expect(hits.map((r) => r.ref)).toEqual(['fact-1']);
+    const changedHits = indexService.searchHybrid('zzz_nomatch', [0, 1, 0], 5, {
+      embeddingModel: 'model-a',
+    });
+    expect(changedHits).toEqual([]);
+  });
+
+  it('applies recency decay in searchHybrid ranking', () => {
+    indexService.upsertFact(sampleFacts[0]!, 'MEMORY.md', [1, 0, 0], {
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    indexService.upsertFact(
+      { ...sampleFacts[1]!, importance: sampleFacts[0]!.importance },
+      'MEMORY.md',
+      [1, 0, 0],
+      { updatedAt: '2026-12-30T00:00:00.000Z' }
+    );
+
+    const hits = indexService.searchHybrid('zzz_nomatch', [1, 0, 0], 5, {
+      nowMs: Date.parse('2026-12-31T00:00:00.000Z'),
+      recencyHalfLifeDays: 30,
+    });
+    expect(hits[0]?.ref).toBe('fact-2');
+    expect(hits[0]!.score).toBeGreaterThan(hits[1]!.score);
   });
 });

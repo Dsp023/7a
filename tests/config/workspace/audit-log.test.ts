@@ -73,4 +73,50 @@ describe("AuditService",() =>{
     expect(recent[1]?.sessionId).toBe("sess_4");
     expect(recent[2]?.sessionId).toBe("sess_5");
   });
+
+  it("rotates audit log by size, caps retained files, and verifies SHA-256 hash chain", async () => {
+    const rotating = new AuditLogService(auditFilePath, {
+      maxFileBytes: 450,
+      maxRotatedFiles: 2,
+    });
+
+    for (let i = 0; i < 8; i++) {
+      await rotating.append({
+        event: "tool_completed",
+        sessionId: `sess_rot_${i}`,
+        tool: "read_file",
+        durationMs: i * 10,
+      });
+    }
+
+    const dirEntries = await fs.readdir(tempDir);
+    const rotatedFiles = dirEntries.filter((f) => f.startsWith("audit.jsonl."));
+    expect(rotatedFiles.length).toBeGreaterThanOrEqual(1);
+    expect(rotatedFiles.length).toBeLessThanOrEqual(2);
+
+    const chainOk = await rotating.verifyChain();
+    expect(chainOk.valid).toBe(true);
+    expect(chainOk.checked).toBeGreaterThanOrEqual(1);
+
+    // Tamper with a line inside the active log file
+    const content = await fs.readFile(auditFilePath, "utf-8");
+    const tampered = content.replace("read_file", "tampered_tool");
+    await fs.writeFile(auditFilePath, tampered, "utf-8");
+
+    const chainBad = await rotating.verifyChain();
+    expect(chainBad.valid).toBe(false);
+    expect(chainBad.reason).toBeDefined();
+  });
+
+  it("readRecentWithStats counts corrupt JSONL lines while returning valid entries", async () => {
+    await auditLog.append({ event: "agent_started", sessionId: "s_ok_1" });
+    await fs.appendFile(auditFilePath, "{not valid json\n", "utf-8");
+    await auditLog.append({ event: "agent_completed", sessionId: "s_ok_2" });
+
+    const stats = await auditLog.readRecentWithStats(10);
+    expect(stats.corruptLines).toBe(1);
+    expect(stats.entries).toHaveLength(2);
+    expect(stats.entries[0]?.sessionId).toBe("s_ok_1");
+    expect(stats.entries[1]?.sessionId).toBe("s_ok_2");
+  });
 });
