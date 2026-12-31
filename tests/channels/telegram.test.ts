@@ -254,6 +254,7 @@ describe("TelegramChannel (Remote Phone Control)", () => {
     const receivedFromTg: Array<Record<string, unknown>> = [];
     const { WebSocketServer } = await import("ws");
     const mockWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => mockWss.once("listening", resolve));
     const port = (mockWss.address() as { port: number }).port;
     let serverWs: import("ws").WebSocket | null = null;
 
@@ -316,6 +317,10 @@ describe("TelegramChannel (Remote Phone Control)", () => {
         message: { message_id: 2, from: { id: 222 }, chat: { id: 222, type: "private" }, text: "/tools" },
       });
 
+      const deadline = Date.now() + 1000;
+      while (receivedFromTg.filter((f) => f.type === "tools_list").length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       const reqs = receivedFromTg.filter((f) => f.type === "tools_list");
       expect(reqs).toHaveLength(2);
       expect(typeof reqs[0]!.requestId).toBe("string");
@@ -454,6 +459,7 @@ describe("TelegramChannel (Remote Phone Control)", () => {
 
     const { WebSocketServer } = await import("ws");
     const mockWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => mockWss.once("listening", resolve));
     const port = (mockWss.address() as { port: number }).port;
     let connections = 0;
 

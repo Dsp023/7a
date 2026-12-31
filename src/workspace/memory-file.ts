@@ -222,4 +222,41 @@ export class MemoryFileService implements MemoryStore {
     });
   }
 
+  async approvePending(id: string): Promise<MemoryFact | null> {
+    return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
+      const pending = await this.listPending();
+      const target = pending.find((fact) => fact.id === id);
+      if (!target) {
+        return null;
+      }
+
+      const remainingPending = pending.filter((fact) => fact.id !== id);
+      const facts = await this.listFacts();
+      const approvedFact: MemoryFact = { ...target, source: "manual" };
+      facts.push(approvedFact);
+
+      await atomicWrite(this.paths.memoryPath, serializeMemoryMarkdown(facts, MEMORY_HEADER));
+      await atomicWrite(
+        this.paths.pendingMemoryPath,
+        serializeMemoryMarkdown(remainingPending, PENDING_HEADER)
+      );
+      return approvedFact;
+    });
+  }
+
+  async rejectPending(id: string): Promise<boolean> {
+    return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
+      const pending = await this.listPending();
+      const remaining = pending.filter((fact) => fact.id !== id);
+      if (remaining.length === pending.length) {
+        return false;
+      }
+
+      await atomicWrite(
+        this.paths.pendingMemoryPath,
+        serializeMemoryMarkdown(remaining, PENDING_HEADER)
+      );
+      return true;
+    });
+  }
 }

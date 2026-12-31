@@ -3,7 +3,7 @@ import { CronService } from "../../daemon/cron.js";
 import { Tool } from "../tool.interface.js";
 
 const manageCronSchema = z.object({
-  action: z.enum(["list", "add", "remove"]),
+  action: z.enum(["list", "add", "remove", "pause", "resume", "run-now", "history"]),
   name: z.string().min(1).optional(),
   schedule: z.string().min(2).optional(),
   prompt: z.string().min(1).optional(),
@@ -14,7 +14,7 @@ export function createCronTool(cron: CronService): Tool {
   return {
     name: "manage_cron",
     description:
-      "List, schedule (@every 30m or 5-field cron), or remove autonomous recurring background tasks.",
+      "List, schedule (@every 30m or 5-field cron), pause, resume, run-now, inspect history, or remove autonomous recurring background tasks.",
     schema: manageCronSchema,
     permission: "MEDIUM",
     timeoutMs: 3_000,
@@ -43,11 +43,36 @@ export function createCronTool(cron: CronService): Tool {
         return { success: true, job };
       }
 
-      if (!parsed.id) {
-        return { success: false, error: "Removing a cron job requires 'id'." };
+      const target = parsed.id ?? parsed.name;
+      if (!target) {
+        return { success: false, error: `Action '${parsed.action}' requires 'id' or 'name'.` };
       }
-      const removed = await cron.remove(parsed.id);
-      return { success: removed, id: parsed.id };
+
+      if (parsed.action === "pause") {
+        const ok = await cron.pause(target);
+        return { success: ok, id: target, enabled: false };
+      }
+
+      if (parsed.action === "resume") {
+        const ok = await cron.resume(target);
+        return { success: ok, id: target, enabled: true };
+      }
+
+      if (parsed.action === "run-now") {
+        const ok = await cron.runNow(target);
+        return { success: ok, id: target };
+      }
+
+      if (parsed.action === "history") {
+        const history = await cron.history(target);
+        if (history === null) {
+          return { success: false, error: `Cron job '${target}' not found.` };
+        }
+        return { success: true, id: target, history };
+      }
+
+      const removed = await cron.remove(target);
+      return { success: removed, id: target };
     },
   };
 }

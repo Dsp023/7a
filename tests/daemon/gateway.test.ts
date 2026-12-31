@@ -181,11 +181,40 @@ const auditlog = new AuditLogService(path.join(tempDir, "audit.jsonl"));
       ws.once("error", reject);
     });
 
+    // Buffer all frames so back-to-back streaming events aren't dropped between awaits
+    const frameQueue: Array<Record<string, unknown>> = [];
+    const waiters: Array<{
+      resolve: (frame: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }> = [];
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+      const waiter = waiters.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(parsed);
+      } else {
+        frameQueue.push(parsed);
+      }
+    });
+    const readFrame = (timeoutMs = 3000): Promise<Record<string, unknown>> => {
+      const queued = frameQueue.shift();
+      if (queued) return Promise.resolve(queued);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = waiters.findIndex((w) => w.timer === timer);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`Timed out waiting for WebSocket message after ${timeoutMs}ms`));
+        }, timeoutMs);
+        waiters.push({ resolve, reject, timer });
+      });
+    };
+
     // Step 1: Authenticate with valid gateway token
-    const authReplyPromise = nextJsonFrame(ws);
     ws.send(JSON.stringify({ type: "auth", token: VALID_TOKEN }));
 
-    const authReply = await authReplyPromise;
+    const authReply = await readFrame();
     expect(authReply).toEqual({ type: "auth_ok" });
 
     // Step 2: Send user message into session 's_gw'
@@ -201,7 +230,7 @@ const auditlog = new AuditLogService(path.join(tempDir, "audit.jsonl"));
     const seenToolStatuses: string[] = [];
     let finalFrame: Record<string, unknown> | null = null;
     while (!finalFrame) {
-      const frame = await nextJsonFrame(ws, 3000);
+      const frame = await readFrame(3000);
       if (frame.type === "error") {
         throw new Error(`Unexpected gateway error frame: ${JSON.stringify(frame)}`);
       }
@@ -222,18 +251,23 @@ const auditlog = new AuditLogService(path.join(tempDir, "audit.jsonl"));
       text: "The current local time has been retrieved.",
     });
 
+    const waitForType = async (expectedType: string): Promise<Record<string, unknown>> => {
+      while (true) {
+        const frame = await readFrame(3000);
+        if (frame.type === expectedType) return frame;
+      }
+    };
+
     // Step 3: Query registered tools and session history via WebSocket frames
-    const toolsReplyPromise = nextJsonFrame(ws);
     ws.send(JSON.stringify({ type: "tools_list" }));
-    const toolsReply = await toolsReplyPromise;
+    const toolsReply = await waitForType("tools_result");
     expect(toolsReply).toMatchObject({
       type: "tools_result",
       tools: [expect.objectContaining({ name: "get_current_time", permission: "LOW" })],
     });
 
-    const historyReplyPromise = nextJsonFrame(ws);
     ws.send(JSON.stringify({ type: "history", sessionId: "s_gw", limit: 10 }));
-    const historyReply = await historyReplyPromise;
+    const historyReply = await waitForType("history_result");
     expect(historyReply).toMatchObject({
       type: "history_result",
       sessionId: "s_gw",

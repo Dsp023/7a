@@ -266,11 +266,15 @@ async function main(): Promise<void> {
     await quota.loadToday();
 
     let agentRef: AgentLoop | null = null;
-    const cron = new CronService(path.join(paths.workspaceDir, "schedules.json"), async (job) => {
-      if (agentRef) {
-        await agentRef.runTurn(`cron:${job.id}`, job.prompt);
-      }
-    });
+    const cron = new CronService(
+      path.join(paths.workspaceDir, "schedules.json"),
+      async (job) => {
+        if (agentRef) {
+          await agentRef.runTurn(job.id, job.prompt);
+        }
+      },
+      { queue, killSwitch, auditlog, logger }
+    );
 
     const registry = new ToolRegistry();
     registry.register(get_current_time);
@@ -345,6 +349,20 @@ async function main(): Promise<void> {
         confirmation,
         registry,
         transcript,
+        memoryStore: memoryFile,
+        queue,
+        getHealth: () => ({
+          db: "ok",
+          cron: cron.getStatus(),
+          telegram: {
+            enabled: config.channels.telegram.enabled,
+            connected: telegramChannel?.isConnected ?? false,
+          },
+          circuits:
+            "getCircuitStates" in llm && typeof llm.getCircuitStates === "function"
+              ? llm.getCircuitStates()
+              : [],
+        }),
         onLog: (entry) => {
           const line = formatGatewayLogLine(entry);
           if (line) console.log(line);
@@ -377,9 +395,9 @@ async function main(): Promise<void> {
           telegramStatusRow = `${tui.green(`● @${telegramChannel.username}`)} ${tui.gray(`(${config.channels.telegram.allowedUserIds.length} allowed)`)}`;
         } catch (err: unknown) {
           telegramChannel = null;
-          telegramStatusRow = tui.red(
-            `failed: ${err instanceof Error ? err.message : String(err)}`
-          );
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = tgToken ? rawMsg.split(tgToken).join("[REDACTED]") : rawMsg;
+          telegramStatusRow = tui.red(`failed: ${safeMsg}`);
         }
       }
     }
@@ -444,7 +462,7 @@ async function main(): Promise<void> {
       }
       shuttingDown = true;
       console.log("\nShutting down 7A Gateway...");
-      const forceTimer = setTimeout(() => process.exit(0), 1_500);
+      const forceTimer = setTimeout(() => process.exit(0), 3_000);
       forceTimer.unref();
 
       killSwitch.trigger();
@@ -453,6 +471,7 @@ async function main(): Promise<void> {
       await processTools.manager.stopAll();
       confirmation.cancelAll();
       await gateway.stop();
+      await queue.drain(2_000);
       sqliteIndex.close();
       process.exit(0);
     };

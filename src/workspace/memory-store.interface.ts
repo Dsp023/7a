@@ -8,6 +8,8 @@ export interface MemoryStore {
   listPending(): Promise<MemoryFact[]>;
   addFact(input: AddFactInput): Promise<MemoryFact>;
   appendPending(inputs: AddFactInput[]): Promise<MemoryFact[]>;
+  approvePending(id: string): Promise<MemoryFact | null>;
+  rejectPending(id: string): Promise<boolean>;
   forgetFact(id: string): Promise<boolean>;
 }
 

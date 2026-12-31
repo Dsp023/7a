@@ -22,7 +22,10 @@ export type AuditEvent =
 | "kill_switch_triggered"
 | "agent_completed"
 | "agent_stopping"
-| "telegram_unauthorized";
+| "telegram_unauthorized"
+| "cron_started"
+| "cron_completed"
+| "cron_failed";
 
 export interface AuditEntry{
     ts?: string;

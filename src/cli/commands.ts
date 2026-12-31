@@ -858,13 +858,51 @@ export async function runCronCliCommand(
     return removed ? `✅ Removed cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
   }
 
+  if (sub === "pause") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron pause <id|name>", 400, "VALIDATION_ERROR");
+    const paused = await cron.pause(idOrName);
+    return paused ? `⏸ Paused cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
+  }
+
+  if (sub === "resume") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron resume <id|name>", 400, "VALIDATION_ERROR");
+    const resumed = await cron.resume(idOrName);
+    return resumed ? `▶ Resumed cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
+  }
+
+  if (sub === "run-now") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron run-now <id|name>", 400, "VALIDATION_ERROR");
+    const jobs = await cron.list();
+    const target = jobs.find((j) => j.id === idOrName || j.name === idOrName);
+    if (!target) return `⚠️ Cron job '${idOrName}' not found.`;
+    return `ℹ️ Job '${target.name}' (${target.id}) is configured. Triggering immediate runs requires the running daemon.`;
+  }
+
+  if (sub === "history") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron history <id|name>", 400, "VALIDATION_ERROR");
+    const history = await cron.history(idOrName);
+    if (history === null) return `⚠️ Cron job '${idOrName}' not found.`;
+    if (history.length === 0) return `No run history recorded for cron job '${idOrName}'.`;
+    return renderBox(
+      `7A Cron History (${idOrName})`,
+      history.map(
+        (h) =>
+          `${tui.gray(h.ts.slice(0, 19))} [${h.status}] ${tui.gray(`${h.durationMs}ms`)}${h.error ? ` ${tui.red(h.error)}` : ""}`
+      )
+    );
+  }
+
   const jobs = await cron.list();
   if (jobs.length === 0) return "No scheduled cron jobs configured.";
   return renderBox(
     "7A Scheduled Cron Jobs",
     jobs.map(
       (j) =>
-        `${tui.white(j.id)} (${tui.white(j.name)}) ${tui.green(`[${j.schedule}]`)} ${tui.gray(`runs=${j.runCount} last=${j.lastStatus ?? "never"}`)}`
+        `${tui.white(j.id)} (${tui.white(j.name)}) ${tui.green(`[${j.schedule}]`)} ${j.enabled ? "" : tui.gray("[paused] ")}${tui.gray(`runs=${j.runCount} last=${j.lastStatus ?? "never"}`)}`
     ),
     'Add job: 7a cron add <name> "@every 30m" "<prompt>"'
   );
