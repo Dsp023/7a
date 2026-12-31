@@ -124,4 +124,189 @@ describe("LaneQueue", () => {
     expect(queue.getDepth("lane-A")).toBe(0);
     expect(queue.getActiveLaneCount()).toBe(0);
   });
+
+  it("5. orders queued jobs by priority (interactive > confirmation > background) with FIFO ties", async () => {
+    const queue = new LaneQueue({ maxQueueDepth: 10 });
+    const order: string[] = [];
+
+    let releaseBlocker!: () => void;
+    const blocker = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    const p0 = queue.enqueue("lane-P", async () => {
+      order.push("blocker");
+      await blocker;
+    });
+    const pBg1 = queue.enqueue(
+      "lane-P",
+      async () => {
+        order.push("bg-1");
+      },
+      { priority: "background" }
+    );
+    const pConf = queue.enqueue(
+      "lane-P",
+      async () => {
+        order.push("confirmation");
+      },
+      { priority: "confirmation" }
+    );
+    const pInt1 = queue.enqueue(
+      "lane-P",
+      async () => {
+        order.push("interactive-1");
+      },
+      { priority: "interactive" }
+    );
+    const pInt2 = queue.enqueue(
+      "lane-P",
+      async () => {
+        order.push("interactive-2");
+      },
+      { priority: "interactive" }
+    );
+    const pBg2 = queue.enqueue(
+      "lane-P",
+      async () => {
+        order.push("bg-2");
+      },
+      { priority: "background" }
+    );
+
+    releaseBlocker();
+    await Promise.all([p0, pBg1, pConf, pInt1, pInt2, pBg2]);
+
+    expect(order).toEqual([
+      "blocker",
+      "interactive-1",
+      "interactive-2",
+      "confirmation",
+      "bg-1",
+      "bg-2",
+    ]);
+  });
+
+  it("6. cancels pre-aborted and queued jobs via AbortSignal without blocking subsequent jobs", async () => {
+    const queue = new LaneQueue();
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      queue.enqueue("lane-A", async () => "never", { signal: preAborted.signal })
+    ).rejects.toMatchObject({ name: "AppError", code: "ACTION_CANCELLED" });
+
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const first = queue.enqueue("lane-A", async () => {
+      await gate;
+      return "first";
+    });
+
+    const secondCtrl = new AbortController();
+    const second = queue.enqueue("lane-A", async () => "second", {
+      signal: secondCtrl.signal,
+    });
+    const third = queue.enqueue("lane-A", async () => "third");
+
+    secondCtrl.abort();
+    await expect(second).rejects.toMatchObject({
+      name: "AppError",
+      code: "ACTION_CANCELLED",
+    });
+
+    releaseFirst();
+    await expect(first).resolves.toBe("first");
+    await expect(third).resolves.toBe("third");
+
+    const stats = queue.stats();
+    expect(stats.completed).toBe(2);
+    expect(stats.cancelled).toBe(2);
+  });
+
+  it("7. enforces per-job timeoutMs and releases the lane slot", async () => {
+    const queue = new LaneQueue();
+
+    const slow = queue.enqueue(
+      "lane-T",
+      async (signal) => {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 500);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return "too-late";
+      },
+      { timeoutMs: 30 }
+    );
+
+    const followUp = queue.enqueue("lane-T", async () => "recovered");
+
+    await expect(slow).rejects.toMatchObject({
+      name: "AppError",
+      code: "TIMEOUT",
+    });
+    await expect(followUp).resolves.toBe("recovered");
+
+    const stats = queue.stats();
+    expect(stats.timedOut).toBe(1);
+    expect(stats.completed).toBe(1);
+  });
+
+  it("8. supports configurable per-lane concurrency and onQueued position callbacks", async () => {
+    const queue = new LaneQueue({
+      defaultConcurrency: 1,
+      laneConcurrency: { "parallel-lane": 2 },
+    });
+
+    let active = 0;
+    let peakActive = 0;
+    const positions: number[] = [];
+
+    const makeJob = (id: number) =>
+      queue.enqueue(
+        "parallel-lane",
+        async () => {
+          active += 1;
+          peakActive = Math.max(peakActive, active);
+          await delay(30);
+          active -= 1;
+          return id;
+        },
+        {
+          onQueued: (pos) => positions.push(pos),
+        }
+      );
+
+    const results = await Promise.all([makeJob(1), makeJob(2), makeJob(3)]);
+    expect(results).toEqual([1, 2, 3]);
+    expect(peakActive).toBe(2);
+    expect(positions).toEqual([1]);
+  });
+
+  it("9. gracefully drains in-flight work and rejects new enqueues while draining", async () => {
+    const queue = new LaneQueue();
+
+    const running = queue.enqueue("lane-D", async () => {
+      await delay(40);
+      return "done";
+    });
+
+    const drainPromise = queue.drain(500);
+
+    await expect(queue.enqueue("lane-D", async () => "late")).rejects.toMatchObject({
+      name: "AppError",
+      code: "ACTION_CANCELLED",
+    });
+
+    const drainResult = await drainPromise;
+    expect(drainResult).toEqual({ drained: true, remaining: 0 });
+    await expect(running).resolves.toBe("done");
+    expect(queue.stats().draining).toBe(true);
+  });
 });

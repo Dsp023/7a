@@ -229,4 +229,298 @@ describe("TelegramChannel (Remote Phone Control)", () => {
     const revokeOut = await runTelegramCliCommand(ctx, ["revoke", "777888"]);
     expect(revokeOut).toContain("Revoked Telegram User ID 777888");
   });
+
+  it("correlates tools_list by requestId, routes errors by sessionId, binds confirmations to chatId, and supports /pending", async () => {
+    const sentCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      const method = String(url).split("/").pop() ?? "";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      sentCalls.push({ method, body });
+      if (method === "getMe") {
+        return new Response(JSON.stringify({ ok: true, result: { id: 1, username: "test_7a_bot" } }));
+      }
+      if (method === "getUpdates") {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }));
+    });
+
+    const receivedFromTg: Array<Record<string, unknown>> = [];
+    const { WebSocketServer } = await import("ws");
+    const mockWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const port = (mockWss.address() as { port: number }).port;
+    let serverWs: import("ws").WebSocket | null = null;
+
+    mockWss.on("connection", (ws) => {
+      serverWs = ws;
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        receivedFromTg.push(frame);
+        if (frame.type === "auth") {
+          ws.send(JSON.stringify({ type: "auth_ok" }));
+        } else if (frame.type === "pending_list") {
+          ws.send(
+            JSON.stringify({
+              type: "pending_result",
+              action: "list",
+              requestId: frame.requestId,
+              facts: [
+                {
+                  id: "m_pend1",
+                  category: "pref",
+                  date: "2026-12-31",
+                  text: "User prefers dark mode",
+                  source: "compaction",
+                  importance: 6,
+                },
+              ],
+            })
+          );
+        } else if (frame.type === "pending_approve") {
+          ws.send(
+            JSON.stringify({
+              type: "pending_result",
+              action: "approve",
+              requestId: frame.requestId,
+              factId: frame.id,
+              ok: true,
+            })
+          );
+        }
+      });
+    });
+
+    const tg = new TelegramChannel({
+      botToken: BOT_TOKEN,
+      wsUrl: `ws://127.0.0.1:${port}`,
+      authToken: AUTH_TOKEN,
+      allowedUserIds: [111, 222],
+      fetchFn: mockFetch,
+    });
+
+    await tg.start();
+    try {
+      // Two different chats invoke /tools out of order
+      await tg.processUpdate({
+        update_id: 10,
+        message: { message_id: 1, from: { id: 111 }, chat: { id: 111, type: "private" }, text: "/tools" },
+      });
+      await tg.processUpdate({
+        update_id: 11,
+        message: { message_id: 2, from: { id: 222 }, chat: { id: 222, type: "private" }, text: "/tools" },
+      });
+
+      const reqs = receivedFromTg.filter((f) => f.type === "tools_list");
+      expect(reqs).toHaveLength(2);
+      expect(typeof reqs[0]!.requestId).toBe("string");
+      expect(reqs[0]!.requestId).not.toBe(reqs[1]!.requestId);
+
+      // Respond to chat 222 FIRST, chat 111 SECOND
+      serverWs!.send(
+        JSON.stringify({
+          type: "tools_result",
+          requestId: reqs[1]!.requestId,
+          tools: [{ name: "tool_for_222", permission: "LOW", description: "d2" }],
+        })
+      );
+      serverWs!.send(
+        JSON.stringify({
+          type: "tools_result",
+          requestId: reqs[0]!.requestId,
+          tools: [{ name: "tool_for_111", permission: "LOW", description: "d1" }],
+        })
+      );
+
+      // Error frame with sessionId routes to chat 111 (NOT lastActiveChatId 222!)
+      serverWs!.send(
+        JSON.stringify({
+          type: "error",
+          code: "RATE_LIMITED",
+          message: "slow down",
+          sessionId: "tg_111",
+        })
+      );
+
+      // Emit confirmation_request bound to tg_111, then try approving from chat 222 (must be blocked)
+      serverWs!.send(
+        JSON.stringify({
+          type: "confirmation_request",
+          confirmationId: "conf_bind1",
+          sessionId: "tg_111",
+          tool: "run_shell",
+          args: { cmd: "ls" },
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        })
+      );
+
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(
+        sentCalls.some(
+          (c) => c.method === "sendMessage" && c.body.chat_id === 222 && String(c.body.text).includes("tool_for_222")
+        )
+      ).toBe(true);
+      expect(
+        sentCalls.some(
+          (c) => c.method === "sendMessage" && c.body.chat_id === 111 && String(c.body.text).includes("tool_for_111")
+        )
+      ).toBe(true);
+      expect(
+        sentCalls.some(
+          (c) => c.method === "sendMessage" && c.body.chat_id === 111 && String(c.body.text).includes("RATE_LIMITED")
+        )
+      ).toBe(true);
+      expect(
+        sentCalls.some(
+          (c) => c.method === "sendMessage" && c.body.chat_id === 222 && String(c.body.text).includes("RATE_LIMITED")
+        )
+      ).toBe(false);
+
+      // Cross-chat callback attempt from chat 222 must NOT emit WS confirm
+      await tg.processUpdate({
+        update_id: 12,
+        callback_query: {
+          id: "cq_hijack",
+          from: { id: 222 },
+          message: { message_id: 3, chat: { id: 222, type: "private" } },
+          data: "confirm:yes:conf_bind1",
+        },
+      });
+      expect(receivedFromTg.filter((f) => f.type === "confirm")).toHaveLength(0);
+
+      // /pending list and /pending approve
+      await tg.processUpdate({
+        update_id: 13,
+        message: { message_id: 4, from: { id: 111 }, chat: { id: 111, type: "private" }, text: "/pending" },
+      });
+      await tg.processUpdate({
+        update_id: 14,
+        message: {
+          message_id: 5,
+          from: { id: 111 },
+          chat: { id: 111, type: "private" },
+          text: "/pending approve m_pend1",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(
+        sentCalls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body.chat_id === 111 &&
+            String(c.body.text).includes("User prefers dark mode")
+        )
+      ).toBe(true);
+      expect(
+        sentCalls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body.chat_id === 111 &&
+            String(c.body.text).includes("m_pend1") &&
+            String(c.body.text).toLowerCase().includes("approved")
+        )
+      ).toBe(true);
+    } finally {
+      await tg.stop();
+      await new Promise<void>((resolve) => mockWss.close(() => resolve()));
+    }
+  });
+
+  it("sanitizes botToken from callTelegramApi errors and auto-reconnects after WS drop", async () => {
+    const logs: string[] = [];
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      const method = String(url).split("/").pop() ?? "";
+      if (method === "getMe") {
+        throw new Error(`fetch failed for https://api.telegram.org/bot${BOT_TOKEN}/getMe`);
+      }
+      if (method === "getUpdates") {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }));
+    });
+
+    const { WebSocketServer } = await import("ws");
+    const mockWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const port = (mockWss.address() as { port: number }).port;
+    let connections = 0;
+
+    mockWss.on("connection", (ws) => {
+      connections += 1;
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        if (frame.type === "auth") {
+          ws.send(JSON.stringify({ type: "auth_ok" }));
+          if (connections === 1) {
+            setTimeout(() => ws.close(1012, "restart"), 20);
+          }
+        }
+      });
+    });
+
+    const tgFail = new TelegramChannel({
+      botToken: BOT_TOKEN,
+      wsUrl: `ws://127.0.0.1:${port}`,
+      authToken: AUTH_TOKEN,
+      allowedUserIds: [111],
+      fetchFn: mockFetch,
+      onLog: (m) => logs.push(m),
+    });
+
+    await expect(tgFail.start()).rejects.not.toThrow(BOT_TOKEN);
+    await tgFail.stop();
+
+    // Verify auto-reconnect when WS closes unexpectedly
+    connections = 0;
+    const mockFetchOk = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      const method = String(url).split("/").pop() ?? "";
+      if (method === "getMe") {
+        return new Response(JSON.stringify({ ok: true, result: { id: 1, username: "rc_bot" } }));
+      }
+      if (method === "getUpdates") {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }));
+    });
+
+    const tgReconnect = new TelegramChannel({
+      botToken: BOT_TOKEN,
+      wsUrl: `ws://127.0.0.1:${port}`,
+      authToken: AUTH_TOKEN,
+      allowedUserIds: [111],
+      fetchFn: mockFetchOk,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 60,
+    });
+
+    await tgReconnect.start();
+    try {
+      const deadline = Date.now() + 1_500;
+      while (Date.now() < deadline && connections < 2) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(connections).toBeGreaterThanOrEqual(2);
+    } finally {
+      await tgReconnect.stop();
+      await new Promise<void>((resolve) => mockWss.close(() => resolve()));
+    }
+  });
 });
