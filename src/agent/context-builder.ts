@@ -6,6 +6,7 @@ import { SkillLoader } from "../skills/skill-loader.js";
 export interface BuildContextOptions {
   allowedTools?: Set<string> | undefined;
   maxMemoryChars?: number | undefined;
+  queryEmbedding?: number[] | undefined;
   onMemoryRetrieved?: ((items: IndexedSearchResult[]) => void) | undefined;
 }
 
@@ -69,7 +70,7 @@ export class ContextBuilder {
       );
     }
 
-    const relevant = this.sqliteIndex.search(userQuery, 5);
+    const relevant = this.sqliteIndex.searchHybrid(userQuery, options?.queryEmbedding, 5);
     const maxMemoryChars = options?.maxMemoryChars ?? DEFAULT_MAX_MEMORY_CHARS;
     if (relevant.length > 0 && maxMemoryChars > 0) {
       const fallbackDate = new Date().toISOString().slice(0, 10);

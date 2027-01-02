@@ -1,7 +1,6 @@
-import fs from "node:fs/promises";
 import { z } from "zod";
 import { Tool } from "../tool.interface.js";
-import { resolvePermittedPath } from "./path-guard.js";
+import { readFileNoFollow, resolvePermittedPath } from "./path-guard.js";
 
 const readFileSchema = z.object({
   path: z.string().min(1),
@@ -30,7 +29,7 @@ export function createReadFileTool(allowedRoots: string | string[]): Tool {
         return { success: false, error: check.error };
       }
 
-      const content = await fs.readFile(check.targetPath, "utf-8");
+      const content = await readFileNoFollow(check.targetPath);
       return {
         success: true,
         path: parsed.path,

@@ -758,6 +758,35 @@ export async function runMemoryCliCommand(
         .join("\n");
     }
 
+    if (sub === "pending") {
+      const pending = await memoryFile.listPending();
+      if (pending.length === 0) return "No pending memory facts.";
+      return pending
+        .map((f) => `- [${f.id}] (${f.category}, imp=${f.importance}) ${f.text}`)
+        .join("\n");
+    }
+
+    if (sub === "approve") {
+      const id = args[1]?.trim();
+      if (!id) throw new AppError("Usage: 7a memory approve <id>", 400, "VALIDATION_ERROR");
+      const approved = await memoryFile.approvePending(id);
+      if (!approved) {
+        throw new AppError(`Pending memory fact '${id}' not found.`, 404, "NOT_FOUND");
+      }
+      sqlite.upsertFact(approved, "MEMORY.md");
+      return `✅ Approved memory fact [${approved.id}] into MEMORY.md and indexed it.`;
+    }
+
+    if (sub === "reject") {
+      const id = args[1]?.trim();
+      if (!id) throw new AppError("Usage: 7a memory reject <id>", 400, "VALIDATION_ERROR");
+      const removed = await memoryFile.rejectPending(id);
+      if (!removed) {
+        throw new AppError(`Pending memory fact '${id}' not found.`, 404, "NOT_FOUND");
+      }
+      return `🗑️ Rejected pending memory fact [${id}].`;
+    }
+
     const [facts, pending] = await Promise.all([memoryFile.listFacts(), memoryFile.listPending()]);
     return renderBox("7A Memory Status", [
       { label: "MEMORY.md", value: `${tui.green(String(facts.length))} verified facts` },

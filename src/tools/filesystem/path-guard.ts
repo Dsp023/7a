@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,15 +6,35 @@ import path from "node:path";
 const BLOCKED_BASENAMES = new Set([
   "gateway.token",
   ".env",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  ".git-credentials",
   "credentials.json",
   "7a.json",
   "skills.lock",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
+  "memory.sqlite",
+  "memory.sqlite-wal",
+  "memory.sqlite-shm",
 ]);
 
-const BLOCKED_EXTENSIONS = new Set([".pem", ".key", ".pfx", ".p12"]);
+const BLOCKED_EXTENSIONS = new Set([
+  ".pem",
+  ".key",
+  ".pfx",
+  ".p12",
+  ".p8",
+  ".jks",
+  ".keystore",
+  ".sqlite",
+  ".sqlite-wal",
+  ".sqlite-shm",
+]);
+
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 export function expandHomePath(inputPath: string): string {
   const trimmed = inputPath.trim();
@@ -52,10 +73,33 @@ function getBlockedSystemRoots(): string[] {
   return roots;
 }
 
+function hasUnsafeRawSegment(rawPath: string): boolean {
+  const segments = rawPath.split(/[\\/]+/);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i] ?? "";
+    if (!seg || seg === "." || seg === "..") continue;
+    // Allow Windows drive letter prefix like C: on win32
+    if (i === 0 && process.platform === "win32" && /^[a-zA-Z]:$/.test(seg)) {
+      continue;
+    }
+    if (seg.includes(":")) return true; // NTFS Alternate Data Stream
+    if (seg.endsWith(".") || seg.endsWith(" ")) return true;
+    const basePart = seg.split(".")[0] ?? "";
+    if (WINDOWS_RESERVED_NAME_RE.test(seg) || WINDOWS_RESERVED_NAME_RE.test(basePart)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSecretOrBlockedTarget(targetPath: string): boolean {
   const base = path.basename(targetPath).toLowerCase();
   const ext = path.extname(base);
-  if (BLOCKED_BASENAMES.has(base) || base.startsWith(".env.") || BLOCKED_EXTENSIONS.has(ext)) {
+  if (
+    BLOCKED_BASENAMES.has(base) ||
+    base.startsWith(".env.") ||
+    BLOCKED_EXTENSIONS.has(ext)
+  ) {
     return true;
   }
   return getBlockedSystemRoots().some((sysRoot) => isInsideRoot(targetPath, sysRoot, true));
@@ -106,6 +150,10 @@ export async function resolvePermittedPath(
   const roots = normalizeAllowedRoots(allowedRoots);
   if (roots.length === 0) return { ok: false, error: "PATH_ACCESS_DENIED" };
 
+  if (hasUnsafeRawSegment(rawPath)) {
+    return { ok: false, error: "PATH_ACCESS_DENIED" };
+  }
+
   const allowRootItself = options.allowRootItself ?? true;
   const expanded = expandHomePath(rawPath);
   const baseRoot = roots[0]!;
@@ -135,4 +183,39 @@ export async function resolvePermittedPath(
   }
 
   return { ok: true, targetPath, matchedRoot };
+}
+
+function getNoFollowFlag(): number {
+  return typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+}
+
+/**
+ * Reads a UTF-8 file using POSIX O_NOFOLLOW when available to prevent symlink races.
+ */
+export async function readFileNoFollow(filePath: string): Promise<string> {
+  const flags = fsConstants.O_RDONLY | getNoFollowFlag();
+  const fh = await fs.open(filePath, flags);
+  try {
+    return await fh.readFile("utf-8");
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Writes or appends UTF-8 content using POSIX O_NOFOLLOW when available to prevent symlink races.
+ */
+export async function writeFileNoFollow(
+  filePath: string,
+  content: string,
+  options: { append?: boolean } = {}
+): Promise<void> {
+  const modeFlag = options.append ? fsConstants.O_APPEND : fsConstants.O_TRUNC;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | modeFlag | getNoFollowFlag();
+  const fh = await fs.open(filePath, flags, 0o600);
+  try {
+    await fh.writeFile(content, "utf-8");
+  } finally {
+    await fh.close();
+  }
 }

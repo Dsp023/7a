@@ -16,6 +16,8 @@ export interface UsageEntry {
   runId: string;
   provider: string;
   model: string;
+  purpose?: string | undefined;
+  fallbackFrom?: string | undefined;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens?: number | undefined;
@@ -29,8 +31,7 @@ export interface ProviderDayUsage {
   requests: number;
 }
 
-export interface QuotaSnapshot {
-  day: string;
+interface QuotaAggregate {
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCachedInputTokens: number;
@@ -39,11 +40,21 @@ export interface QuotaSnapshot {
   byProvider: Record<string, ProviderDayUsage>;
 }
 
+export interface QuotaSnapshot extends QuotaAggregate {
+  day: string;
+}
+
+export interface MonthlyQuotaSnapshot extends QuotaAggregate {
+  month: string;
+}
+
 export interface QuotaRecordInput {
   sessionId: string;
   runId: string;
   provider: string;
   model: string;
+  purpose?: string | undefined;
+  fallbackFrom?: string | undefined;
   usage: TokenUsage;
   day?: string | undefined;
 }
@@ -59,6 +70,8 @@ export interface TurnQuotaResult {
 
 export interface QuotaGuard {
   loadToday(day?: string): Promise<QuotaSnapshot>;
+  loadMonth?(month?: string): Promise<MonthlyQuotaSnapshot>;
+  utcMonth?(date?: Date): string;
   record(params: QuotaRecordInput): Promise<UsageEntry>;
   getSnapshot(day?: string): QuotaSnapshot;
   isDailyExceeded(day?: string): boolean;
@@ -69,9 +82,25 @@ export function utcDay(date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
 
+export function utcMonth(date = new Date()): string {
+  return date.toISOString().slice(0, 7);
+}
+
 function emptySnapshot(day: string): QuotaSnapshot {
   return {
     day,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCachedInputTokens: 0,
+    totalTokens: 0,
+    totalRequests: 0,
+    byProvider: {},
+  };
+}
+
+function emptyMonthSnapshot(month: string): MonthlyQuotaSnapshot {
+  return {
+    month,
     totalInputTokens: 0,
     totalOutputTokens: 0,
     totalCachedInputTokens: 0,
@@ -92,7 +121,18 @@ function cloneSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
   };
 }
 
-function applyEntryToSnapshot(snapshot: QuotaSnapshot, entry: UsageEntry): void {
+function cloneMonthSnapshot(snapshot: MonthlyQuotaSnapshot): MonthlyQuotaSnapshot {
+  const byProvider: Record<string, ProviderDayUsage> = {};
+  for (const [provider, usage] of Object.entries(snapshot.byProvider)) {
+    byProvider[provider] = { ...usage };
+  }
+  return {
+    ...snapshot,
+    byProvider,
+  };
+}
+
+function applyEntryToSnapshot(snapshot: QuotaAggregate, entry: UsageEntry): void {
   const input = Math.max(0, entry.inputTokens ?? 0);
   const output = Math.max(0, entry.outputTokens ?? 0);
   const cached = Math.max(0, entry.cachedInputTokens ?? 0);
@@ -120,9 +160,27 @@ function applyEntryToSnapshot(snapshot: QuotaSnapshot, entry: UsageEntry): void 
   };
 }
 
+function normalizeParsedEntry(entry: Partial<UsageEntry>, fallbackDay: string): UsageEntry {
+  return {
+    ts: typeof entry.ts === "string" ? entry.ts : `${fallbackDay}T00:00:00.000Z`,
+    day: typeof entry.day === "string" ? entry.day : fallbackDay,
+    sessionId: typeof entry.sessionId === "string" ? entry.sessionId : "",
+    runId: typeof entry.runId === "string" ? entry.runId : "",
+    provider: typeof entry.provider === "string" ? entry.provider : "unknown",
+    model: typeof entry.model === "string" ? entry.model : "unknown",
+    ...(typeof entry.purpose === "string" ? { purpose: entry.purpose } : {}),
+    ...(typeof entry.fallbackFrom === "string" ? { fallbackFrom: entry.fallbackFrom } : {}),
+    inputTokens: typeof entry.inputTokens === "number" ? entry.inputTokens : 0,
+    outputTokens: typeof entry.outputTokens === "number" ? entry.outputTokens : 0,
+    ...(typeof entry.cachedInputTokens === "number"
+      ? { cachedInputTokens: entry.cachedInputTokens }
+      : {}),
+  };
+}
+
 /**
  * Pure Token & Turn Quota Guard. Tracks raw input/output/cached tokens and request
- * counts per provider and UTC day with zero hardcoded currency pricing.
+ * counts per provider and UTC day/month with zero hardcoded currency pricing.
  */
 export class QuotaService implements QuotaGuard {
   private readonly limits: QuotaLimits;
@@ -141,6 +199,10 @@ export class QuotaService implements QuotaGuard {
     };
   }
 
+  utcMonth(date = new Date()): string {
+    return utcMonth(date);
+  }
+
   private getOrCreateBucket(day: string): QuotaSnapshot {
     let bucket = this.byDay.get(day);
     if (!bucket) {
@@ -150,17 +212,23 @@ export class QuotaService implements QuotaGuard {
     return bucket;
   }
 
-  async loadToday(day = utcDay()): Promise<QuotaSnapshot> {
-    const bucket = emptySnapshot(day);
-    let raw: string;
+  private async readRawUsageLog(): Promise<string | null> {
     try {
-      raw = await fs.readFile(this.usageLogPath, "utf-8");
+      return await fs.readFile(this.usageLogPath, "utf-8");
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        this.byDay.set(day, bucket);
-        return cloneSnapshot(bucket);
+        return null;
       }
       throw err;
+    }
+  }
+
+  async loadToday(day = utcDay()): Promise<QuotaSnapshot> {
+    const bucket = emptySnapshot(day);
+    const raw = await this.readRawUsageLog();
+    if (raw === null) {
+      this.byDay.set(day, bucket);
+      return cloneSnapshot(bucket);
     }
 
     for (const rawLine of raw.split("\n")) {
@@ -172,19 +240,7 @@ export class QuotaService implements QuotaGuard {
           entry.day === day ||
           (typeof entry.ts === "string" && entry.ts.startsWith(day));
         if (!matchesDay) continue;
-        applyEntryToSnapshot(bucket, {
-          ts: typeof entry.ts === "string" ? entry.ts : `${day}T00:00:00.000Z`,
-          day: typeof entry.day === "string" ? entry.day : day,
-          sessionId: typeof entry.sessionId === "string" ? entry.sessionId : "",
-          runId: typeof entry.runId === "string" ? entry.runId : "",
-          provider: typeof entry.provider === "string" ? entry.provider : "unknown",
-          model: typeof entry.model === "string" ? entry.model : "unknown",
-          inputTokens: typeof entry.inputTokens === "number" ? entry.inputTokens : 0,
-          outputTokens: typeof entry.outputTokens === "number" ? entry.outputTokens : 0,
-          ...(typeof entry.cachedInputTokens === "number"
-            ? { cachedInputTokens: entry.cachedInputTokens }
-            : {}),
-        });
+        applyEntryToSnapshot(bucket, normalizeParsedEntry(entry, day));
       } catch {
         // Ignore malformed trailing line
       }
@@ -192,6 +248,34 @@ export class QuotaService implements QuotaGuard {
 
     this.byDay.set(day, bucket);
     return cloneSnapshot(bucket);
+  }
+
+  async loadMonth(month = utcMonth()): Promise<MonthlyQuotaSnapshot> {
+    const bucket = emptyMonthSnapshot(month);
+    const raw = await this.readRawUsageLog();
+    if (raw === null) {
+      return cloneMonthSnapshot(bucket);
+    }
+
+    for (const rawLine of raw.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const entry = JSON.parse(line) as Partial<UsageEntry>;
+        const period =
+          typeof entry.day === "string" && entry.day.length > 0
+            ? entry.day
+            : typeof entry.ts === "string"
+              ? entry.ts
+              : "";
+        if (!period.startsWith(month)) continue;
+        applyEntryToSnapshot(bucket, normalizeParsedEntry(entry, `${month}-01`));
+      } catch {
+        // Ignore malformed trailing line
+      }
+    }
+
+    return cloneMonthSnapshot(bucket);
   }
 
   async record(params: QuotaRecordInput): Promise<UsageEntry> {
@@ -204,6 +288,8 @@ export class QuotaService implements QuotaGuard {
       runId: params.runId,
       provider: params.provider,
       model: params.model,
+      ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
+      ...(params.fallbackFrom !== undefined ? { fallbackFrom: params.fallbackFrom } : {}),
       inputTokens: params.usage.inputTokens,
       outputTokens: params.usage.outputTokens,
       ...(params.usage.cachedInputTokens !== undefined

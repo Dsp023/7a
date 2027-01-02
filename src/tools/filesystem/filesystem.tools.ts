@@ -3,7 +3,11 @@ import path from "node:path";
 import { z } from "zod";
 import { Tool } from "../tool.interface.js";
 import { createReadFileTool } from "./read-file.tool.js";
-import { normalizeAllowedRoots, resolvePermittedPath } from "./path-guard.js";
+import {
+  normalizeAllowedRoots,
+  resolvePermittedPath,
+  writeFileNoFollow,
+} from "./path-guard.js";
 
 const listDirSchema = z.object({
   path: z.string().min(1).optional(),
@@ -112,11 +116,9 @@ export function createWriteFileTool(allowedRoots: string | string[]): Tool {
         await fs.mkdir(path.dirname(check.targetPath), { recursive: true });
       }
 
-      if (parsed.append) {
-        await fs.appendFile(check.targetPath, parsed.content, "utf-8");
-      } else {
-        await fs.writeFile(check.targetPath, parsed.content, "utf-8");
-      }
+      await writeFileNoFollow(check.targetPath, parsed.content, {
+        append: parsed.append,
+      });
 
       return {
         success: true,

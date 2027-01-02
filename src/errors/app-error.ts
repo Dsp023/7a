@@ -7,6 +7,7 @@ export type ErrorCode =
 | "QUEUE_FULL"
 | "RATE_LIMITED"
 | "TOOL_NOT_FOUND"
+| "NOT_FOUND"
 | "INTERNAL_ERROR"
 | "TOOL_TIMEOUT"
 | "TIMEOUT";
