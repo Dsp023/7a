@@ -94,8 +94,12 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
       expect(started.success).toBe(true);
 
       // Wait briefly for stdout
-      await new Promise((r) => setTimeout(r, 150));
-      const logView = manager.getLogs(started.process.id, 10);
+      let logView = manager.getLogs(started.process.id, 10);
+      const deadline = Date.now() + 2000;
+      while (!logView?.lines.length && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        logView = manager.getLogs(started.process.id, 10);
+      }
       expect(logView?.lines.join("\n")).toContain("key=[REDACTED]");
       expect(logView?.lines.join("\n")).not.toContain("AIzaSy");
 
