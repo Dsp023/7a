@@ -87,13 +87,15 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
     const runBg = tools.find((t) => t.name === "run_background")!;
 
     try {
+      const scriptPath = require('node:path').join(tmpDir, 'bg-worker.mjs');
+      require('node:fs').writeFileSync(scriptPath, "console.log('key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz'); setInterval(() =, 1000);\n", 'utf8');
+      const cmd = process.platform === 'win32' ? `& '${process.execPath}' '${scriptPath}'` : `"${process.execPath}" "${scriptPath}"`;
       const started = (await runBg.execute({
-        command: `${JSON.stringify(process.execPath)} -e console.log('key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz');setInterval(Boolean,1000)`,
+        command: cmd,
         cwd: tmpDir,
       })) as { success: boolean; process: { id: string } };
       expect(started.success).toBe(true);
 
-      // Poll stdout so slower Windows child-process spawns have enough headroom
       let logView = manager.getLogs(started.process.id, 10);
       const deadline = Date.now() + 10_000;
       while (!logView?.lines.join("\n").includes("key=[REDACTED]") && Date.now() < deadline) {
@@ -103,10 +105,7 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
       expect(logView?.lines.join("\n")).toContain("key=[REDACTED]");
       expect(logView?.lines.join("\n")).not.toContain("AIzaSy");
 
-      // Exceeding maxProcesses throws AppError
-      expect(() =>
-        manager.start(`${JSON.stringify(process.execPath)} -e setInterval(Boolean,1000)`, tmpDir)
-      ).toThrowError(AppError);
+      expect(() => manager.start(cmd, tmpDir)).toThrowError(AppError);
 
       expect(await manager.stop(started.process.id)).toBe(true);
     } finally {
