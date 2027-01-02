@@ -93,10 +93,10 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
       })) as { success: boolean; process: { id: string } };
       expect(started.success).toBe(true);
 
-      // Wait briefly for stdout
+      // Poll stdout so slower Windows child-process spawns have enough headroom
       let logView = manager.getLogs(started.process.id, 10);
-      const deadline = Date.now() + 2000;
-      while (!logView?.lines.length && Date.now() < deadline) {
+      const deadline = Date.now() + 10_000;
+      while (!logView?.lines.join("\n").includes("key=[REDACTED]") && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
         logView = manager.getLogs(started.process.id, 10);
       }

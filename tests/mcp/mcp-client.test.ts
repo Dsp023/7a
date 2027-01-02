@@ -91,7 +91,7 @@ describe("McpStdioClient (zero-dependency JSON-RPC 2.0 adapter)", () => {
       name: "fake",
       command: process.execPath,
       args: ["-e", FAKE_MCP_SERVER_SCRIPT],
-      timeoutMs: 2_000,
+      timeoutMs: 10_000,
     });
     clients.push(client);
 
@@ -123,6 +123,7 @@ describe("McpStdioClient (zero-dependency JSON-RPC 2.0 adapter)", () => {
       name: "slowfake",
       command: process.execPath,
       args: ["-e", FAKE_MCP_SERVER_SCRIPT],
+      connectTimeoutMs: 10_000,
       timeoutMs: 250,
     });
     clients.push(client);

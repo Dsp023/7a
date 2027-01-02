@@ -12,6 +12,7 @@ export interface McpClientOptions {
   readonly envAllowlist?: string[] | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly connectTimeoutMs?: number | undefined;
 }
 
 export interface McpToolDescriptor {
@@ -108,6 +109,7 @@ export class McpStdioClient {
   private readonly envAllowlist: string[];
   private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly timeoutMs: number;
+  private readonly connectTimeoutMs: number;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
@@ -122,6 +124,7 @@ export class McpStdioClient {
     this.envAllowlist = options.envAllowlist ?? [];
     this.env = options.env;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? this.timeoutMs;
   }
 
   async connect(signal?: AbortSignal): Promise<void> {
@@ -161,7 +164,9 @@ export class McpStdioClient {
         clientInfo: { name: "7a-agent", version: "0.1.1" },
         capabilities: {},
       },
-      signal
+      signal,
+      `MCP request 'initialize'`,
+      this.connectTimeoutMs
     );
 
     this.sendNotification("notifications/initialized", {});
@@ -310,7 +315,8 @@ export class McpStdioClient {
     method: string,
     params: Record<string, unknown>,
     signal?: AbortSignal,
-    label = `MCP request '${method}'`
+    label = `MCP request '${method}'`,
+    timeoutMs = this.timeoutMs
   ): Promise<unknown> {
     if (!this.child || this.closed) {
       return Promise.reject(new Error(`${label} failed: MCP client is not connected`));
@@ -336,8 +342,8 @@ export class McpStdioClient {
         if (!entry) return;
         this.pending.delete(id);
         entry.cleanup();
-        reject(new Error(`${label} timeout after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+        reject(new Error(`${label} timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
       timer.unref();
 
       const cleanup = (): void => {
