@@ -21,6 +21,7 @@ export const ConfirmFrameSchema = z.object({
   type: z.literal("confirm"),
   confirmationId: z.string().min(1),
   approved: z.boolean(),
+  scope: z.enum(["once", "session"]).optional(),
   sessionId: SessionIdSchema.optional(),
 });
 
@@ -37,6 +38,27 @@ export const HistoryFrameSchema = z.object({
 
 export const ToolsListFrameSchema = z.object({
   type: z.literal("tools_list"),
+  requestId: RequestIdSchema,
+});
+
+export const SessionsListFrameSchema = z.object({
+  type: z.literal("sessions_list"),
+  requestId: RequestIdSchema,
+});
+
+export const SkillsListFrameSchema = z.object({
+  type: z.literal("skills_list"),
+  requestId: RequestIdSchema,
+});
+
+export const CompactFrameSchema = z.object({
+  type: z.literal("compact"),
+  sessionId: SessionIdSchema,
+  requestId: RequestIdSchema,
+});
+
+export const StatusFrameSchema = z.object({
+  type: z.literal("status"),
   requestId: RequestIdSchema,
 });
 
@@ -64,6 +86,10 @@ export const ClientFrameSchema = z.discriminatedUnion("type", [
   StopFrameSchema,
   HistoryFrameSchema,
   ToolsListFrameSchema,
+  SessionsListFrameSchema,
+  SkillsListFrameSchema,
+  CompactFrameSchema,
+  StatusFrameSchema,
   PendingListFrameSchema,
   PendingApproveFrameSchema,
   PendingRejectFrameSchema,
@@ -80,6 +106,18 @@ export interface PendingFactSummary {
   date: string;
 }
 
+export interface SessionSummary {
+  sessionId: string;
+  messageCount: number;
+  updatedAt: string;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  approved: boolean;
+}
+
 export type ServerFrame =
   | { type: "auth_ok" }
   | { type: "auth_error"; message: string }
@@ -93,6 +131,8 @@ export type ServerFrame =
       iteration: number;
       inputTokens: number;
       outputTokens: number;
+      provider?: string | undefined;
+      cachedInputTokens?: number | undefined;
     }
   | { type: "assistant_final"; sessionId: string; runId: string; text: string }
   | { type: "turn_completed"; sessionId: string; runId: string; iterations: number }
@@ -117,6 +157,29 @@ export type ServerFrame =
       type: "tools_result";
       requestId?: string | undefined;
       tools: Array<{ name: string; permission: string; description: string }>;
+    }
+  | {
+      type: "sessions_result";
+      requestId?: string | undefined;
+      sessions: SessionSummary[];
+    }
+  | {
+      type: "skills_result";
+      requestId?: string | undefined;
+      skills: SkillSummary[];
+    }
+  | {
+      type: "compact_result";
+      requestId?: string | undefined;
+      sessionId: string;
+      compacted: boolean;
+      messageCount: number;
+      summary?: string | undefined;
+    }
+  | {
+      type: "status_result";
+      requestId?: string | undefined;
+      status: Record<string, unknown>;
     }
   | {
       type: "history_result";

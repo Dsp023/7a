@@ -43,11 +43,16 @@ function clonePlan(plan: SessionPlan): SessionPlan {
   };
 }
 
+export interface PlanManager {
+  tool: Tool;
+  getPlan(sessionId: string): Promise<SessionPlan | null>;
+}
+
 /**
- * Per-session structured planning tool enabling multi-step ReAct task tracking across turns
- * with optional atomic disk persistence.
+ * Per-session structured planning manager enabling multi-step ReAct task tracking
+ * across turns with optional atomic disk persistence and read-only inspection.
  */
-export function createPlanTool(options?: PlanToolOptions): Tool {
+export function createPlanManager(options?: PlanToolOptions): PlanManager {
   const plansBySession = new Map<string, SessionPlan>();
   const storagePath = options?.storagePath;
   let loaded = storagePath === undefined;
@@ -89,7 +94,7 @@ export function createPlanTool(options?: PlanToolOptions): Tool {
     await next;
   };
 
-  return {
+  const tool: Tool = {
     name: "manage_plan",
     description:
       "Create, update, or inspect a structured multi-step execution plan for complex tasks in the current session.",
@@ -178,4 +183,17 @@ export function createPlanTool(options?: PlanToolOptions): Tool {
       return { success: true, plan: clonePlan(updated) };
     },
   };
+
+  return {
+    tool,
+    async getPlan(sessionId: string): Promise<SessionPlan | null> {
+      await ensureLoaded();
+      const plan = plansBySession.get(sessionId);
+      return plan ? clonePlan(plan) : null;
+    },
+  };
+}
+
+export function createPlanTool(options?: PlanToolOptions): Tool {
+  return createPlanManager(options).tool;
 }

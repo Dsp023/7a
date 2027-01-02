@@ -70,6 +70,7 @@ type ToolOutcome =
 export type AgentEvent =
   | { type: "turn_started"; sessionId: string; runId: string }
   | { type: "llm_request"; sessionId: string; runId: string; iteration: number }
+  | { type: "assistant_delta"; sessionId: string; runId: string; text: string }
   | {
       type: "llm_usage";
       sessionId: string;
@@ -77,6 +78,8 @@ export type AgentEvent =
       iteration: number;
       inputTokens: number;
       outputTokens: number;
+      provider?: string | undefined;
+      cachedInputTokens?: number | undefined;
     }
   | {
       type: "tool_requested";
@@ -488,12 +491,30 @@ export class AgentLoop {
               }
 
               this.emit({ type: "llm_request", sessionId, runId, iteration });
-              response = await this.deps.llm.generateResponse({
+              const llmRequest = {
                 messages: promptMessages,
                 tools: this.deps.registry.toDefinitions(activeAllowedTools),
                 ...(turnController ? { signal: turnController.signal } : {}),
                 ...(staticSystemPrefix !== undefined ? { staticSystemPrefix } : {}),
-              });
+              };
+              if (this.deps.llm.generateStream) {
+                let streamedResponse: LLMResponse | undefined;
+                for await (const chunk of this.deps.llm.generateStream(llmRequest)) {
+                  if (chunk.type === "delta" && chunk.text.length > 0) {
+                    this.emit({
+                      type: "assistant_delta",
+                      sessionId,
+                      runId,
+                      text: chunk.text,
+                    });
+                  } else if (chunk.type === "done") {
+                    streamedResponse = chunk.response;
+                  }
+                }
+                response = streamedResponse;
+              } else {
+                response = await this.deps.llm.generateResponse(llmRequest);
+              }
               break;
             } catch (err: unknown) {
               if (
@@ -578,6 +599,10 @@ export class AgentLoop {
             iteration,
             inputTokens: response.usage.inputTokens,
             outputTokens: response.usage.outputTokens,
+            provider: servedProvider,
+            ...(response.cachedInputTokens !== undefined
+              ? { cachedInputTokens: response.cachedInputTokens }
+              : {}),
           });
 
           const postTurnCheck = this.deps.quota?.isTurnExceeded({

@@ -14,6 +14,7 @@ export type ConfirmationEmitter = (prompt: ConfirmationPrompt) => void;
 
 interface PendingConfirmation {
   sessionId: string;
+  toolName: string;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
 }
@@ -44,6 +45,10 @@ export class ConfirmationService {
     return this.pending.get(confirmationId)?.sessionId;
   }
 
+  getToolName(confirmationId: string): string | undefined {
+    return this.pending.get(confirmationId)?.toolName;
+  }
+
   request(sessionId: string, tool: Tool, args: unknown): Promise<boolean> {
     if (!this.emitter) {
       return Promise.resolve(false);
@@ -60,7 +65,7 @@ export class ConfirmationService {
         }
       }, this.timeoutMs);
 
-      this.pending.set(confirmationId, { sessionId, resolve, timer });
+      this.pending.set(confirmationId, { sessionId, toolName: tool.name, resolve, timer });
 
       this.emitter!({
         confirmationId,

@@ -318,6 +318,10 @@ export class QuotaService implements QuotaGuard {
     return cloneSnapshot(bucket ?? emptySnapshot(day));
   }
 
+  getLimits(): QuotaLimits {
+    return { ...this.limits };
+  }
+
   isDailyExceeded(day = utcDay()): boolean {
     const bucket = this.byDay.get(day);
     if (!bucket) return false;

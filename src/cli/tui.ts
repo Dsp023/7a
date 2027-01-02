@@ -187,12 +187,12 @@ export function renderBox(
 
 /**
  * Renders the sharp warm-amber Permission Required box shown in the thread:
- * ┌─ Permission Required ─────────────────────────────┐
- * │ ⚠ PermissionService: Allow run_command ...? [y/N] │
- * └───────────────────────────────────────────────────┘
+ * ┌─ Permission Required ────────────────────────────────────────────────────┐
+ * │ ⚠ PermissionService: Allow run_command ...? [y] once  [a] session  [N] deny │
+ * └──────────────────────────────────────────────────────────────────────────┘
  */
 export function renderPermissionBox(tool: string, args: unknown): string {
-  const cols = Math.max(54, Math.min(100, (defaultStdout.columns ?? 100) - 2));
+  const cols = Math.max(76, Math.min(110, (defaultStdout.columns ?? 100) - 2));
   const innerWidth = cols - 2;
   const rawArgStr =
     typeof args === "object" && args !== null && !Array.isArray(args)
@@ -202,13 +202,16 @@ export function renderPermissionBox(tool: string, args: unknown): string {
           .map(String)[0] ?? JSON.stringify(args)
       : JSON.stringify(args);
 
+  const hintsPlain = "[y] once  [a] session  [N] deny";
+  const prefixPlain = `⚠ PermissionService: Allow ${tool} '`;
+  const suffixPlain = `'? ${hintsPlain}`;
   const compactArg = rawArgStr.replace(/\s+/g, " ").trim();
-  const maxArgLen = Math.max(16, innerWidth - tool.length - 36);
+  const maxArgLen = Math.max(8, innerWidth - 2 - prefixPlain.length - suffixPlain.length);
   const shownArg =
-    compactArg.length > maxArgLen ? `${compactArg.slice(0, maxArgLen - 3)}...` : compactArg;
+    compactArg.length > maxArgLen ? `${compactArg.slice(0, Math.max(0, maxArgLen - 3))}...` : compactArg;
 
-  const linePlain = `⚠ PermissionService: Allow ${tool} '${shownArg}'? [y/N]`;
-  const lineStyled = `${tui.amber("⚠")} ${tui.amber(`PermissionService: Allow ${tool}`)} ${tui.peach(`'${shownArg}'`)}? ${tui.white("[y/N]")}`;
+  const linePlain = `${prefixPlain}${shownArg}${suffixPlain}`;
+  const lineStyled = `${tui.amber("⚠")} ${tui.amber(`PermissionService: Allow ${tool}`)} ${tui.peach(`'${shownArg}'`)}? ${tui.white(hintsPlain)}`;
   const pad = Math.max(0, innerWidth - 2 - linePlain.length);
 
   const title = "Permission Required";
@@ -447,6 +450,7 @@ export function formatGatewayLogLine(entry: GatewayLogEvent): string | null {
         case "turn_started":
           return `${clock}  ${tui.white("◆")} Turn started ${tui.gray(`(${ev.sessionId})`)}`;
         case "llm_request":
+        case "assistant_delta":
           return null;
         case "llm_usage":
           return `${clock}    ${tui.gray(`↳ step ${ev.iteration}: ${ev.inputTokens} in / ${ev.outputTokens} out`)}`;

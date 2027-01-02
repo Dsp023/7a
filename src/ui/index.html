@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>7A Operator Console</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar" aria-label="Gateway status and controls">
+        <div class="topbar-left">
+          <span class="brand-mark" aria-hidden="true">◆</span>
+          <span class="brand-name">7A</span>
+          <span class="divider"></span>
+          <span id="conn-badge" class="status-pill status-offline" role="status" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="conn-text">offline</span>
+          </span>
+          <span id="meta-model" class="mono meta-item" title="Configured primary model">—</span>
+          <span id="meta-perm" class="mono badge-neutral" title="Permission mode">—</span>
+        </div>
+        <div class="topbar-right">
+          <span id="meta-quota" class="mono meta-item tabular" title="QuotaGuard live usage">0 tok · 0 req</span>
+          <button id="btn-compact" type="button" class="btn btn-ghost" title="Compact active session">Compact</button>
+          <button id="btn-stop" type="button" class="btn btn-danger-ghost" title="Stop active turn (Esc)">Stop</button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost" title="Refresh inspector panels">Refresh</button>
+          <button id="btn-auth" type="button" class="btn btn-ghost" title="Manage session token">Token</button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="sidebar" aria-label="Sessions">
+          <div class="panel-header">
+            <span class="panel-title">Sessions</span>
+            <button id="btn-new-session" type="button" class="btn btn-xs">New</button>
+          </div>
+          <div class="new-session-row">
+            <input
+              id="input-session-id"
+              type="text"
+              class="input input-mono"
+              placeholder="session_id"
+              aria-label="Session identifier"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-switch-session" type="button" class="btn btn-xs">Open</button>
+          </div>
+          <ul id="sessions-list" class="sessions-list" role="listbox" aria-label="Stored sessions"></ul>
+        </aside>
+
+        <main class="main-pane" aria-label="Conversation">
+          <div class="main-header">
+            <div class="main-header-info">
+              <span class="label-muted">SESSION</span>
+              <span id="active-session-label" class="mono">s_default</span>
+            </div>
+            <div class="main-header-actions">
+              <button id="btn-load-history" type="button" class="btn btn-xs">History</button>
+              <button id="btn-clear-view" type="button" class="btn btn-xs">Clear</button>
+            </div>
+          </div>
+
+          <div id="feed" class="feed" role="log" aria-live="polite" aria-relevant="additions text"></div>
+
+          <div id="pending-confirm-host" class="confirm-host" aria-live="assertive"></div>
+
+          <form id="composer-form" class="composer" aria-label="Send message">
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="2"
+              placeholder="Send a prompt to 7A… (Enter to send, Shift+Enter newline, Ctrl+K focus, Esc stop)"
+              aria-label="Prompt input"
+            ></textarea>
+            <div class="composer-bar">
+              <span id="turn-indicator" class="mono meta-item">idle</span>
+              <div class="composer-actions">
+                <button id="btn-send" type="submit" class="btn btn-primary">Send</button>
+              </div>
+            </div>
+          </form>
+        </main>
+
+        <aside class="inspector" aria-label="Inspector">
+          <div class="inspector-tabs" role="tablist" aria-label="Inspector views">
+            <button type="button" role="tab" class="tab active" data-tab="memory" aria-selected="true">Memory</button>
+            <button type="button" role="tab" class="tab" data-tab="soul" aria-selected="false">Soul</button>
+            <button type="button" role="tab" class="tab" data-tab="plan" aria-selected="false">Plan</button>
+            <button type="button" role="tab" class="tab" data-tab="cron" aria-selected="false">Cron</button>
+            <button type="button" role="tab" class="tab" data-tab="quota" aria-selected="false">Quota</button>
+            <button type="button" role="tab" class="tab" data-tab="skills" aria-selected="false">Skills</button>
+          </div>
+          <div id="inspector-body" class="inspector-body" role="tabpanel"></div>
+        </aside>
+      </div>
+    </div>
+
+    <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <div class="modal">
+        <h1 id="auth-title" class="modal-title">Authenticate Gateway</h1>
+        <p class="modal-copy">
+          Enter the local session token from <code class="inline-code">~/.7a/gateway.token</code>.
+          Stored in <code class="inline-code">sessionStorage</code> for this tab only.
+        </p>
+        <form id="auth-form" class="auth-form">
+          <label for="auth-token-input" class="field-label">Gateway Session Token</label>
+          <input
+            id="auth-token-input"
+            type="password"
+            class="input input-mono"
+            placeholder="Paste token"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <p id="auth-error" class="error-text hidden" role="alert"></p>
+          <div class="modal-actions">
+            <button id="btn-auth-clear" type="button" class="btn btn-ghost">Clear</button>
+            <button type="submit" class="btn btn-primary">Connect</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

@@ -1,4 +1,6 @@
 import http from "node:http";
+import fs from "node:fs/promises";
+import path from "node:path";
 import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { AppError } from "../errors/app-error.js";
@@ -9,7 +11,14 @@ import { ConfirmationService } from "../security/confirmation.js";
 import { IToolRegistry } from "../tools/tool-registry.js";
 import { MemoryStore } from "../workspace/memory-store.interface.js";
 import { TranscriptService } from "../workspace/transcript.js";
-import { parseClientFrame, ServerFrame } from "./protocol.js";
+import {
+  parseClientFrame,
+  PendingFactSummary,
+  ServerFrame,
+  SessionIdSchema,
+  SessionSummary,
+  SkillSummary,
+} from "./protocol.js";
 
 export interface Gateway {
   start(): Promise<{ host: string; port: number }>;
@@ -26,6 +35,20 @@ export interface GatewayOptions {
   rateLimitMaxFrames?: number;
   rateLimitWindowMs?: number;
   requireOrigin?: boolean;
+  staticUiDir?: string;
+}
+
+export interface MemorySnapshot {
+  memoryMd: string;
+  soulMd: string;
+  userMd: string;
+  pending: PendingFactSummary[];
+}
+
+export interface CompactResult {
+  compacted: boolean;
+  messageCount: number;
+  summary?: string;
 }
 
 export type GatewayLogEvent =
@@ -46,6 +69,16 @@ export interface GatewayDependencies {
   transcript?: TranscriptService;
   memoryStore?: MemoryStore;
   queue?: LaneQueue;
+  sessionsLister?: () => Promise<SessionSummary[]>;
+  skillsProvider?: () => Promise<SkillSummary[]>;
+  memoryReader?: () => Promise<MemorySnapshot>;
+  planProvider?: (sessionId: string) => Promise<unknown>;
+  cronProvider?: () => Promise<unknown[]>;
+  quotaProvider?: () => { snapshot: unknown; limits: unknown };
+  compactor?: (sessionId: string) => Promise<CompactResult>;
+  modelName?: string;
+  permissionMode?: string;
+  onSessionGrant?: (sessionId: string, toolName: string) => void;
   getHealth?: () => Record<string, unknown>;
   onStop?: (sessionId?: string) => void;
   onLog?: (entry: GatewayLogEvent) => void;
@@ -55,8 +88,86 @@ const DEFAULT_MAX_PAYLOAD_BYTES = 1_048_576;
 const DEFAULT_RATE_LIMIT_MAX_FRAMES = 60;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 10_000;
 
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
+
+const UI_SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* http://127.0.0.1:* http://localhost:* http://[::1]:*; frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY",
+  "Cache-Control": "no-store",
+};
+
 function sha256(value: string): Buffer {
   return crypto.createHash("sha256").update(value, "utf-8").digest();
+}
+
+export function isLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "localhost";
+}
+
+function isLoopbackAddress(addr: string | undefined): boolean {
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return (
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "[::1]" ||
+      parsed.hostname === "::1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isValidHostHeader(hostHeader: string | undefined): boolean {
+  if (hostHeader === undefined) return true;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    return (
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractHttpToken(req: http.IncomingMessage): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    return token.length > 0 ? token : undefined;
+  }
+  const altHeader = req.headers["x-7a-token"];
+  if (typeof altHeader === "string") {
+    const token = altHeader.trim();
+    return token.length > 0 ? token : undefined;
+  }
+  return undefined;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(payload));
 }
 
 export class GatewayServer implements Gateway {
@@ -67,6 +178,7 @@ export class GatewayServer implements Gateway {
   private readonly rateLimitMaxFrames: number;
   private readonly rateLimitWindowMs: number;
   private readonly requireOrigin: boolean;
+  private readonly staticUiDir: string | undefined;
   private readonly sessionSockets = new Map<string, Set<WebSocket>>();
   private readonly startedAtMs = Date.now();
 
@@ -86,6 +198,7 @@ export class GatewayServer implements Gateway {
     this.rateLimitMaxFrames = options.rateLimitMaxFrames ?? DEFAULT_RATE_LIMIT_MAX_FRAMES;
     this.rateLimitWindowMs = options.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
     this.requireOrigin = options.requireOrigin ?? false;
+    this.staticUiDir = options.staticUiDir ? path.resolve(options.staticUiDir) : undefined;
 
     this.unsubscribeAgent =
       this.deps.agent.addEventListener?.((event) => {
@@ -120,6 +233,16 @@ export class GatewayServer implements Gateway {
       return;
     }
 
+    if (event.type === "assistant_delta") {
+      this.broadcastSession(event.sessionId, {
+        type: "assistant_delta",
+        sessionId: event.sessionId,
+        runId: event.runId,
+        text: event.text,
+      });
+      return;
+    }
+
     if (event.type === "llm_usage") {
       this.broadcastSession(event.sessionId, {
         type: "llm_usage",
@@ -128,6 +251,10 @@ export class GatewayServer implements Gateway {
         iteration: event.iteration,
         inputTokens: event.inputTokens,
         outputTokens: event.outputTokens,
+        ...(event.provider !== undefined ? { provider: event.provider } : {}),
+        ...(event.cachedInputTokens !== undefined
+          ? { cachedInputTokens: event.cachedInputTokens }
+          : {}),
       });
       return;
     }
@@ -214,15 +341,185 @@ export class GatewayServer implements Gateway {
     };
   }
 
-  async start(): Promise<{ host: string; port: number }> {
-    this.server = http.createServer((req, res) => {
-      if (req.method === "GET" && req.url === "/health") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(this.buildHealthPayload()));
+  private buildStatusPayload(): Record<string, unknown> {
+    const quota = this.deps.quotaProvider?.();
+    return {
+      status: "ok",
+      uptimeMs: Math.max(0, Date.now() - this.startedAtMs),
+      activeTurns: this.activeTurns,
+      ...(this.deps.modelName !== undefined ? { modelName: this.deps.modelName } : {}),
+      ...(this.deps.permissionMode !== undefined
+        ? { permissionMode: this.deps.permissionMode }
+        : {}),
+      ...(this.deps.queue ? { queue: this.deps.queue.stats() } : {}),
+      ...(quota !== undefined ? { quota } : {}),
+      ...(this.deps.getHealth ? { health: this.deps.getHealth() } : {}),
+    };
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<void> {
+    const rawUrl = req.url ?? "/";
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, `http://${this.host}`);
+    } catch {
+      sendJson(res, 400, { error: "BAD_REQUEST" });
+      return;
+    }
+
+    const pathname = parsedUrl.pathname;
+
+    if (req.method === "GET" && pathname === "/health") {
+      sendJson(res, 200, this.buildHealthPayload());
+      return;
+    }
+
+    if (pathname.startsWith("/api/")) {
+      if (!isLoopbackAddress(req.socket.remoteAddress) || !isValidHostHeader(req.headers.host)) {
+        sendJson(res, 403, { error: "FORBIDDEN" });
         return;
       }
-      res.writeHead(404);
-      res.end();
+      const origin = req.headers.origin;
+      if (
+        origin !== undefined &&
+        !this.allowedOrigins.has(origin) &&
+        !isLoopbackOrigin(origin)
+      ) {
+        sendJson(res, 403, { error: "FORBIDDEN" });
+        return;
+      }
+      const token = extractHttpToken(req);
+      if (!token || !this.verifyToken(token)) {
+        sendJson(res, 401, { error: "UNAUTHORIZED" });
+        return;
+      }
+      if (req.method !== "GET") {
+        sendJson(res, 405, { error: "METHOD_NOT_ALLOWED" });
+        return;
+      }
+
+      if (pathname === "/api/status") {
+        sendJson(res, 200, this.buildStatusPayload());
+        return;
+      }
+      if (pathname === "/api/sessions") {
+        const sessions = (await this.deps.sessionsLister?.()) ?? [];
+        sendJson(res, 200, { sessions });
+        return;
+      }
+      if (pathname === "/api/skills") {
+        const skills = (await this.deps.skillsProvider?.()) ?? [];
+        sendJson(res, 200, { skills });
+        return;
+      }
+      if (pathname === "/api/memory") {
+        const memory = (await this.deps.memoryReader?.()) ?? {
+          memoryMd: "",
+          soulMd: "",
+          userMd: "",
+          pending: [],
+        };
+        sendJson(res, 200, memory);
+        return;
+      }
+      if (pathname === "/api/plan") {
+        const sidParam = parsedUrl.searchParams.get("sessionId") ?? "s_default";
+        const parsedSid = SessionIdSchema.safeParse(sidParam);
+        if (!parsedSid.success) {
+          sendJson(res, 400, { error: "INVALID_SESSION_ID" });
+          return;
+        }
+        const plan = (await this.deps.planProvider?.(parsedSid.data)) ?? null;
+        sendJson(res, 200, { sessionId: parsedSid.data, plan });
+        return;
+      }
+      if (pathname === "/api/cron") {
+        const jobs = (await this.deps.cronProvider?.()) ?? [];
+        sendJson(res, 200, { jobs });
+        return;
+      }
+
+      sendJson(res, 404, { error: "NOT_FOUND" });
+      return;
+    }
+
+    if (req.method === "GET" && this.staticUiDir && isLoopbackHost(this.host)) {
+      if (!isLoopbackAddress(req.socket.remoteAddress) || !isValidHostHeader(req.headers.host)) {
+        res.writeHead(403, UI_SECURITY_HEADERS);
+        res.end("Forbidden");
+        return;
+      }
+
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(rawUrl.split("?")[0] ?? "/");
+      } catch {
+        res.writeHead(400, UI_SECURITY_HEADERS);
+        res.end("Bad Request");
+        return;
+      }
+
+      if (decodedPath.includes("\0") || decodedPath.includes("\\") || decodedPath.includes("..")) {
+        res.writeHead(403, UI_SECURITY_HEADERS);
+        res.end("Forbidden");
+        return;
+      }
+
+      const relPath = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+      const resolved = path.resolve(this.staticUiDir, relPath);
+      if (resolved !== this.staticUiDir && !resolved.startsWith(this.staticUiDir + path.sep)) {
+        res.writeHead(403, UI_SECURITY_HEADERS);
+        res.end("Forbidden");
+        return;
+      }
+
+      const ext = path.extname(resolved).toLowerCase();
+      const contentType = STATIC_MIME_TYPES[ext];
+      if (!contentType) {
+        res.writeHead(404, UI_SECURITY_HEADERS);
+        res.end("Not Found");
+        return;
+      }
+
+      try {
+        const [realUiRoot, realTarget] = await Promise.all([
+          fs.realpath(this.staticUiDir),
+          fs.realpath(resolved),
+        ]);
+        if (realTarget !== realUiRoot && !realTarget.startsWith(realUiRoot + path.sep)) {
+          res.writeHead(403, UI_SECURITY_HEADERS);
+          res.end("Forbidden");
+          return;
+        }
+        const data = await fs.readFile(realTarget);
+        res.writeHead(200, {
+          ...UI_SECURITY_HEADERS,
+          "Content-Type": contentType,
+        });
+        res.end(data);
+      } catch {
+        res.writeHead(404, UI_SECURITY_HEADERS);
+        res.end("Not Found");
+      }
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  }
+
+  async start(): Promise<{ host: string; port: number }> {
+    this.server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch(() => {
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: "INTERNAL_ERROR" });
+        } else {
+          res.end();
+        }
+      });
     });
 
     this.wss = new WebSocketServer({
@@ -231,13 +528,23 @@ export class GatewayServer implements Gateway {
     });
 
     this.server.on("upgrade", (req, socket, head) => {
+      if (
+        isLoopbackHost(this.host) &&
+        (!isLoopbackAddress(req.socket.remoteAddress) || !isValidHostHeader(req.headers.host))
+      ) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       const origin = req.headers.origin;
       if (origin === undefined && this.requireOrigin) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
       }
-      if (origin !== undefined && !this.allowedOrigins.has(origin)) {
+      const allowLoopbackUi =
+        this.staticUiDir !== undefined && isLoopbackHost(this.host) && origin !== undefined && isLoopbackOrigin(origin);
+      if (origin !== undefined && !this.allowedOrigins.has(origin) && !allowLoopbackUi) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
@@ -337,6 +644,7 @@ export class GatewayServer implements Gateway {
 
           if (frame.type === "confirm") {
             const ownerSessionId = this.deps.confirmation?.getSessionId(frame.confirmationId);
+            const toolName = this.deps.confirmation?.getToolName(frame.confirmationId);
             if (ownerSessionId) {
               if (
                 (frame.sessionId && frame.sessionId !== ownerSessionId) ||
@@ -360,6 +668,11 @@ export class GatewayServer implements Gateway {
               return;
             }
 
+            const targetSessionId = ownerSessionId ?? frame.sessionId;
+            if (frame.approved && frame.scope === "session" && toolName && targetSessionId) {
+              this.deps.onSessionGrant?.(targetSessionId, toolName);
+            }
+
             this.deps.onLog?.({
               type: "confirmation_resolved",
               confirmationId: frame.confirmationId,
@@ -368,8 +681,61 @@ export class GatewayServer implements Gateway {
             this.deps.confirmation?.resolve(
               frame.confirmationId,
               frame.approved,
-              ownerSessionId ?? frame.sessionId
+              targetSessionId
             );
+            return;
+          }
+
+          if (frame.type === "status") {
+            this.sendFrame(ws, {
+              type: "status_result",
+              ...(frame.requestId ? { requestId: frame.requestId } : {}),
+              status: this.buildStatusPayload(),
+            });
+            return;
+          }
+
+          if (frame.type === "sessions_list") {
+            const sessions = (await this.deps.sessionsLister?.()) ?? [];
+            this.sendFrame(ws, {
+              type: "sessions_result",
+              ...(frame.requestId ? { requestId: frame.requestId } : {}),
+              sessions,
+            });
+            return;
+          }
+
+          if (frame.type === "skills_list") {
+            const skills = (await this.deps.skillsProvider?.()) ?? [];
+            this.sendFrame(ws, {
+              type: "skills_result",
+              ...(frame.requestId ? { requestId: frame.requestId } : {}),
+              skills,
+            });
+            return;
+          }
+
+          if (frame.type === "compact") {
+            if (this.isSessionClaimedByOthers(frame.sessionId, ws)) {
+              this.sendFrame(ws, {
+                type: "error",
+                code: "FORBIDDEN",
+                message: "Not subscribed to target session.",
+                sessionId: frame.sessionId,
+              });
+              return;
+            }
+            const result = this.deps.compactor
+              ? await this.deps.compactor(frame.sessionId)
+              : { compacted: false, messageCount: 0 };
+            this.sendFrame(ws, {
+              type: "compact_result",
+              ...(frame.requestId ? { requestId: frame.requestId } : {}),
+              sessionId: frame.sessionId,
+              compacted: result.compacted,
+              messageCount: result.messageCount,
+              ...(result.summary !== undefined ? { summary: result.summary } : {}),
+            });
             return;
           }
 

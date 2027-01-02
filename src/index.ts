@@ -2,6 +2,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { env } from "./config/env.js";
 import { bootstrapWorkspace } from "./bootstrap.js";
 import { LaneQueue } from "./queue/lane-queue.js";
@@ -12,7 +13,7 @@ import { get_current_time } from "./tools/builtins/get-current-time.tool.js";
 import { get_system_info } from "./tools/builtins/get-system-info.tool.js";
 import { createCronTool } from "./tools/builtins/cron.tool.js";
 import { AgentLoop } from "./agent/agent-loop.js";
-import { GatewayServer } from "./daemon/gateway.js";
+import { GatewayServer, isLoopbackHost } from "./daemon/gateway.js";
 import {
   formatClock,
   formatGatewayLogLine,
@@ -32,7 +33,7 @@ import { createWebTools } from "./tools/web/web.tools.js";
 import { createShellTool } from "./tools/computer/shell.tool.js";
 import { createProcessTools, BackgroundProcessManager } from "./tools/computer/process-manager.tool.js";
 import { createCodeAstTool } from "./tools/code/code-ast.tool.js";
-import { createPlanTool } from "./tools/builtins/plan.tool.js";
+import { createPlanManager } from "./tools/builtins/plan.tool.js";
 import { normalizeAllowedRoots } from "./tools/filesystem/path-guard.js";
 import { seedStarterSkillsIfEmpty } from "./skills/starter-skills.js";
 import { KillSwitch } from "./security/kill-switch.js";
@@ -124,6 +125,8 @@ function printUsage(unknownCommand?: string): void {
       [
         cmdRow("7a gateway [start|status]", "Start or check the 127.0.0.1 WebSocket daemon"),
         cmdRow('7a chat [-q "<query>"] [-s <session>]', "Interactive TUI chat or one-shot query"),
+        cmdRow("7a tui [-s <session>]", "Full interactive TUI console (alias of chat)"),
+        cmdRow("7a ui", "Start loopback-only Gateway + local Web UI console"),
         cmdRow("7a status [--json]", "Overview of gateway, models, memory, and quota"),
         cmdRow("7a sessions [list|show <id>]", "Inspect conversation transcripts"),
         cmdRow("7a memory [status|search <q>|index]", "Query or rebuild MEMORY.md + index.sqlite"),
@@ -229,7 +232,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "daemon" || (command === "gateway" && (args[0] === undefined || args[0] === "start"))) {
+  const isUiMode = command === "ui";
+  if (
+    isUiMode ||
+    command === "daemon" ||
+    (command === "gateway" && (args[0] === undefined || args[0] === "start"))
+  ) {
+    if (isUiMode && !isLoopbackHost(config.gateway.host)) {
+      console.error(
+        `Refusing to serve 7A Web UI on non-loopback host '${config.gateway.host}'. Bind gateway.host to 127.0.0.1, localhost, or ::1.`
+      );
+      process.exitCode = 1;
+      return;
+    }
     const logger = createRedactedLogger();
     const queue = new LaneQueue();
     const transcript = new TranscriptService(paths.sessionsDir, logger);
@@ -279,7 +294,10 @@ async function main(): Promise<void> {
     const registry = new ToolRegistry();
     registry.register(get_current_time);
     registry.register(get_system_info);
-    registry.register(createPlanTool());
+    const planManager = createPlanManager({
+      storagePath: path.join(paths.workspaceDir, "plans.json"),
+    });
+    registry.register(planManager.tool);
     registry.register(createCronTool(cron));
     for (const t of createMemoryTools(memoryFile, sqliteIndex)) registry.register(t);
     for (const t of createWindowsTools()) registry.register(t);
@@ -341,8 +359,55 @@ async function main(): Promise<void> {
 
     cron.start(30_000);
 
+    const readTextOrEmpty = async (filePath: string): Promise<string> => {
+      try {
+        return await fs.readFile(filePath, "utf-8");
+      } catch {
+        return "";
+      }
+    };
+
+    const listStoredSessions = async () => {
+      try {
+        const entries = await fs.readdir(paths.sessionsDir);
+        const results: Array<{
+          sessionId: string;
+          messageCount: number;
+          updatedAt: string;
+        }> = [];
+        for (const name of entries) {
+          if (!name.endsWith(".jsonl")) continue;
+          const fullPath = path.join(paths.sessionsDir, name);
+          const [st, raw] = await Promise.all([
+            fs.stat(fullPath),
+            fs.readFile(fullPath, "utf-8"),
+          ]);
+          const messageCount = raw
+            .split(/\r?\n/)
+            .filter((line) => line.trim().length > 0).length;
+          results.push({
+            sessionId: name.slice(0, -".jsonl".length),
+            messageCount,
+            updatedAt: st.mtime.toISOString(),
+          });
+        }
+        return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      } catch {
+        return [];
+      }
+    };
+
+    const staticUiDir = isUiMode
+      ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "ui")
+      : undefined;
+
     const gateway = new GatewayServer(
-      { host: config.gateway.host, port: config.gateway.port, authToken },
+      {
+        host: isUiMode ? "127.0.0.1" : config.gateway.host,
+        port: config.gateway.port,
+        authToken,
+        ...(staticUiDir !== undefined ? { staticUiDir } : {}),
+      },
       {
         agent,
         killSwitch,
@@ -351,6 +416,60 @@ async function main(): Promise<void> {
         transcript,
         memoryStore: memoryFile,
         queue,
+        modelName: config.agent.model.primary,
+        permissionMode: config.security.permissionMode,
+        onSessionGrant: (sid, toolName) => {
+          permissions.grantSessionTool(sid, toolName);
+        },
+        sessionsLister: listStoredSessions,
+        skillsProvider: async () => {
+          const [index, lock] = await Promise.all([
+            skillLoader.listIndex(),
+            skillLock.readLock(),
+          ]);
+          return index.map((sk) => ({
+            name: sk.name,
+            description: sk.description,
+            approved: Boolean(lock[sk.name]),
+          }));
+        },
+        memoryReader: async () => {
+          const [memoryMd, soulMd, userMd, pending] = await Promise.all([
+            readTextOrEmpty(paths.memoryPath),
+            readTextOrEmpty(paths.soulPath),
+            readTextOrEmpty(paths.userPath),
+            memoryFile.listPending(),
+          ]);
+          return {
+            memoryMd,
+            soulMd,
+            userMd,
+            pending: pending.map((f) => ({
+              id: f.id,
+              text: f.text,
+              category: f.category,
+              source: f.source,
+              importance: f.importance,
+              date: f.date,
+            })),
+          };
+        },
+        planProvider: (sid) => planManager.getPlan(sid),
+        cronProvider: () => cron.list(),
+        quotaProvider: () => ({
+          snapshot: quota.getSnapshot(),
+          limits: quota.getLimits(),
+        }),
+        compactor: async (sid) => {
+          const before = await transcript.read(sid);
+          const after = await compaction.maybeFlush(sid, before, { force: true });
+          const compacted = after.length < before.length;
+          return {
+            compacted,
+            messageCount: after.length,
+            ...(compacted ? { summary: `reduced ${before.length} -> ${after.length} msgs` } : {}),
+          };
+        },
         getHealth: () => ({
           db: "ok",
           cron: cron.getStatus(),
@@ -409,6 +528,12 @@ async function main(): Promise<void> {
 
     const dashboardRows = [
       { label: "Gateway", value: `${tui.green("● online")}  ${tui.white(`ws://${addr.host}:${addr.port}`)}` },
+      ...(isUiMode
+        ? [
+            { label: "Web UI", value: tui.cyan(`http://127.0.0.1:${addr.port}/`) },
+            { label: "Token File", value: tui.gray(paths.tokenPath) },
+          ]
+        : []),
       { label: "Model", value: tui.white(config.agent.model.primary) },
       ...(config.agent.model.fallbacks.length > 0
         ? [{ label: "Fallbacks", value: tui.gray(config.agent.model.fallbacks.join(" -> ")) }]
@@ -447,9 +572,11 @@ async function main(): Promise<void> {
     console.log(tui.hairline("─".repeat(cols)));
     console.log(
       renderBox(
-        "7A Daemon — local gateway",
+        isUiMode ? "7A Web UI — loopback gateway" : "7A Daemon — local gateway",
         dashboardRows,
-        "^C Shutdown   7a chat   7a status   7a logs",
+        isUiMode
+          ? "^C Shutdown   7a tui   7a status   7a logs"
+          : "^C Shutdown   7a chat   7a tui   7a status   7a logs",
         "zinc"
       )
     );
@@ -481,7 +608,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "chat") {
+  if (command === "chat" || command === "tui") {
     const qIdx = args.indexOf("-q");
     const sIdx = args.indexOf("-s");
     const sessionId = sIdx !== -1 && args[sIdx + 1] ? args[sIdx + 1] : "s_default";

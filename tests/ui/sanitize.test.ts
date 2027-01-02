@@ -39,11 +39,14 @@ describe("Web UI XSS sanitization", () => {
     expect(html).not.toContain("<script");
     expect(html).not.toContain("<img");
     expect(html).not.toContain("<svg");
-    expect(html).not.toMatch(/onerror\s*=/i);
-    expect(html).not.toMatch(/onload\s*=/i);
+    expect(html).not.toMatch(/<[^>]*onerror\s*=/i);
+    expect(html).not.toMatch(/<[^>]*onload\s*=/i);
     expect(html).not.toMatch(/href\s*=\s*["']?javascript:/i);
     expect(html).not.toMatch(/href\s*=\s*["']?data:/i);
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;");
+    expect(html).toContain("click me (blocked link)");
+    expect(html).not.toContain("click me (blocked link))");
     expect(html).toContain(`href="https://example.com"`);
     expect(html).toContain(`rel="noopener noreferrer"`);
   });
