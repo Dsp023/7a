@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { AppError } from "../../../src/errors/app-error.js";
+import { SevenAConfigSchema } from "../../../src/config/config.service.js";
 import { ConfirmationService } from "../../../src/security/confirmation.js";
 import { PermissionService } from "../../../src/security/permissions.js";
 import { PermissionLevel, Tool } from "../../../src/tools/tool.interface.js";
@@ -112,5 +113,78 @@ describe("ConfirmationService & PermissionService", () => {
     confirmation.cancelAll();
     expect(await pendingPromise).toBe(false);
     expect(confirmation.pendingCount).toBe(0);
+  });
+
+  it("defaults config and PermissionService to 'standard' mode (prompts for MEDIUM tools)", async () => {
+    const defaults = SevenAConfigSchema.parse({});
+    expect(defaults.security.permissionMode).toBe("standard");
+
+    const prompts: string[] = [];
+    const confirmation = new ConfirmationService({
+      timeoutMs: 500,
+      onPrompt: (p) => {
+        prompts.push(p.tool);
+        queueMicrotask(() => confirmation.resolve(p.confirmationId, true));
+      },
+    });
+    const perms = new PermissionService(confirmation);
+    const mediumTool = makeTool("write_file", "MEDIUM");
+
+    await expect(
+      perms.check(mediumTool, {}, { sessionId: "s_std", untrustedContentSeen: false })
+    ).resolves.toBeUndefined();
+    expect(prompts).toEqual(["write_file"]);
+  });
+
+  it("supports scoped session grants without bypassing BLOCKED or tainted writesMemory", async () => {
+    const prompts: string[] = [];
+    const confirmation = new ConfirmationService({
+      timeoutMs: 500,
+      onPrompt: (p) => {
+        prompts.push(`${p.sessionId}:${p.tool}`);
+        queueMicrotask(() => confirmation.resolve(p.confirmationId, false));
+      },
+    });
+    const perms = new PermissionService(confirmation, "standard");
+    const mediumTool = makeTool("write_file", "MEDIUM");
+    const blockedTool = makeTool("raw_exec", "BLOCKED");
+    const memoryTool = makeTool("remember", "MEDIUM", true);
+
+    perms.grantSessionTool("s_grant", "write_file");
+    perms.grantSessionTool("s_grant", "raw_exec");
+    perms.grantSessionTool("s_grant", "remember");
+
+    expect(perms.hasSessionGrant("s_grant", "write_file")).toBe(true);
+    expect(perms.hasSessionGrant("s_other", "write_file")).toBe(false);
+
+    // Granted MEDIUM tool skips prompt only for s_grant
+    await expect(
+      perms.check(mediumTool, {}, { sessionId: "s_grant", untrustedContentSeen: false })
+    ).resolves.toBeUndefined();
+    expect(prompts).toHaveLength(0);
+
+    // Other session is still prompted
+    await expect(
+      perms.check(mediumTool, {}, { sessionId: "s_other", untrustedContentSeen: false })
+    ).rejects.toMatchObject({ code: "ACTION_CANCELLED" });
+    expect(prompts).toEqual(["s_other:write_file"]);
+
+    // Grant NEVER bypasses BLOCKED
+    await expect(
+      perms.check(blockedTool, {}, { sessionId: "s_grant", untrustedContentSeen: false })
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+
+    // Grant NEVER bypasses tainted writesMemory
+    await expect(
+      perms.check(memoryTool, {}, { sessionId: "s_grant", untrustedContentSeen: true })
+    ).rejects.toMatchObject({ code: "ACTION_CANCELLED" });
+    expect(prompts).toEqual(["s_other:write_file", "s_grant:remember"]);
+
+    // Revoking restores prompting
+    perms.revokeSessionGrants("s_grant");
+    expect(perms.hasSessionGrant("s_grant", "write_file")).toBe(false);
+    await expect(
+      perms.check(mediumTool, {}, { sessionId: "s_grant", untrustedContentSeen: false })
+    ).rejects.toMatchObject({ code: "ACTION_CANCELLED" });
   });
 });

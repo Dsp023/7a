@@ -1,38 +1,41 @@
 // src/llm/adapters/gemini.adapter.ts
 import crypto from "node:crypto";
 import { AppError } from "../../errors/app-error.js";
+import { createNoopLogger, Logger } from "../../observability/logger.js";
+import { ToolCall } from "../../workspace/transcript.js";
 import {
+  classifyHttpError,
+  classifyThrownError,
+  combineAbortSignals,
+  parseRetryAfterMs,
+  readSseEvents,
+  sleepWithSignal,
+} from "../http-helpers.js";
+import {
+  LLMError,
   LLMProvider,
   LLMRequest,
   LLMResponse,
+  LLMStreamChunk,
+  TokenUsage,
   ToolDefinition,
 } from "../llm.interface.js";
-import { ToolCall, TranscriptMessage } from "../../workspace/transcript.js";
 
 export interface GeminiAdapterOptions {
   apiKey: string;
-  model?: string;
-  timeoutMs?: number;
-  maxRetries?: number;
-  retryBaseDelayMs?: number;
-  fetchFn?: typeof fetch;
+  model?: string | undefined;
+  timeoutMs?: number | undefined;
+  maxRetries?: number | undefined;
+  retryBaseDelayMs?: number | undefined;
+  fetchFn?: typeof fetch | undefined;
+  logger?: Logger | undefined;
 }
 
 const TRANSIENT_STATUS_CODES = new Set([429, 503, 504]);
 
-const UNSUPPORTED_GEMINI_SCHEMA_KEYS = new Set([
-  "$schema",
-  "additionalProperties",
-  "default",
-  "minLength",
-  "maxLength",
-  "minimum",
-  "maximum",
-  "pattern",
-  "format",
-]);
+const UNSUPPORTED_GEMINI_SCHEMA_KEYS = new Set(["$schema", "additionalProperties"]);
 
-// Strip JSON Schema keywords that Gemini's functionDeclarations reject
+// Strip only JSON Schema keywords that Gemini's functionDeclarations reject.
 function sanitizeGeminiSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) {
     return schema.map(sanitizeGeminiSchema);
@@ -56,11 +59,33 @@ function sanitizeGeminiSchema(schema: unknown): unknown {
   return schema;
 }
 
+interface GeminiResponsePart {
+  text?: string;
+  functionCall?: { name: string; args?: unknown };
+  thoughtSignature?: string;
+  thought_signature?: string;
+}
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: {
+      parts?: GeminiResponsePart[];
+    };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    cachedContentTokenCount?: number;
+  };
+}
+
 export class GeminiAdapter implements LLMProvider {
   public readonly name = "gemini";
   private readonly model: string;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly logger: Logger;
 
   constructor(private readonly options: GeminiAdapterOptions) {
     if (!options.apiKey.trim()) {
@@ -69,12 +94,27 @@ export class GeminiAdapter implements LLMProvider {
     this.model = options.model ?? "gemini-2.5-flash";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.logger = options.logger ?? createNoopLogger();
+  }
+
+  private resolveModel(request: LLMRequest): string {
+    const rawModel = (request.model ?? this.model).trim().replace(/^["']|["']$/g, "");
+    return rawModel.replace(/^models\//, "");
   }
 
   private buildPayload(request: LLMRequest): Record<string, unknown> {
     const systemTexts: string[] = [];
     const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
     const callIdToName = new Map<string, string>();
+
+    // Pre-pass so functionResponse.name resolves even if ordering is unusual.
+    for (const msg of request.messages) {
+      if (msg.role === "assistant" && msg.toolCalls) {
+        for (const call of msg.toolCalls) {
+          callIdToName.set(call.id, call.name);
+        }
+      }
+    }
 
     for (const msg of request.messages) {
       if (msg.role === "system") {
@@ -92,7 +132,6 @@ export class GeminiAdapter implements LLMProvider {
         if (msg.content) parts.push({ text: msg.content });
         if (msg.toolCalls) {
           for (const call of msg.toolCalls) {
-            callIdToName.set(call.id, call.name);
             const part: Record<string, unknown> = {
               functionCall: {
                 name: call.name,
@@ -151,79 +190,140 @@ export class GeminiAdapter implements LLMProvider {
       ];
     }
 
+    const generationConfig: Record<string, unknown> = {};
+    if (request.maxOutputTokens !== undefined) {
+      generationConfig.maxOutputTokens = request.maxOutputTokens;
+    }
+    if (request.temperature !== undefined) {
+      generationConfig.temperature = request.temperature;
+    }
+    if (Object.keys(generationConfig).length > 0) {
+      payload.generationConfig = generationConfig;
+    }
+
     return payload;
   }
 
-  async generateResponse(request: LLMRequest): Promise<LLMResponse> {
-    const rawModel = (request.model ?? this.model).trim().replace(/^["']|["']$/g, "");
-    const model = rawModel.replace(/^models\//, "");
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
-
-    const payloadJson = JSON.stringify(this.buildPayload(request));
+  private async fetchWithRetry(
+    url: string,
+    payloadJson: string,
+    callerSignal?: AbortSignal | undefined
+  ): Promise<Response> {
     const maxRetries = this.options.maxRetries ?? 2;
     const baseDelayMs = this.options.retryBaseDelayMs ?? 600;
 
     let res: Response | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      res = await this.fetchFn(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": this.options.apiKey,
-        },
-        body: payloadJson,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
+      try {
+        res = await this.fetchFn(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": this.options.apiKey,
+          },
+          body: payloadJson,
+          signal: combineAbortSignals(callerSignal, this.timeoutMs),
+        });
+      } catch (err: unknown) {
+        const classified = classifyThrownError(this.name, err, callerSignal);
+        if (classified.retryable && attempt < maxRetries) {
+          const delayMs = baseDelayMs * (attempt + 1);
+          this.logger.warn("Transient Gemini transport failure; retrying", {
+            kind: classified.kind,
+            attempt: attempt + 1,
+            maxRetries,
+            delayMs,
+          });
+          await sleepWithSignal(delayMs, callerSignal);
+          continue;
+        }
+        throw classified;
+      }
 
-      if (res.ok) break;
+      if (res.ok) return res;
 
+      const retryAfterHeader = res.headers.get("retry-after");
       if (TRANSIENT_STATUS_CODES.has(res.status) && attempt < maxRetries) {
-        const delayMs = baseDelayMs * (attempt + 1);
-        console.warn(
-          `[GeminiAdapter] Transient HTTP ${res.status}; retrying in ${delayMs}ms (${attempt + 1}/${maxRetries})...`
-        );
-        await new Promise((r) => setTimeout(r, delayMs));
+        const delayMs = parseRetryAfterMs(retryAfterHeader) ?? baseDelayMs * (attempt + 1);
+        this.logger.warn("Transient Gemini HTTP response; retrying", {
+          status: res.status,
+          attempt: attempt + 1,
+          maxRetries,
+          delayMs,
+        });
+        await sleepWithSignal(delayMs, callerSignal);
         continue;
       }
 
       const errBody = await res.text().catch(() => "");
-      console.error(`[GeminiAdapter] HTTP ${res.status}:`, errBody.slice(0, 500));
-      throw new AppError(
-        `Gemini API request failed with status ${res.status}`,
-        res.status >= 500 ? 502 : 400,
-        "INTERNAL_ERROR"
-      );
+      const classified = classifyHttpError(this.name, res.status, errBody, retryAfterHeader);
+      this.logger.error("Gemini API request failed", {
+        status: res.status,
+        kind: classified.kind,
+      });
+      throw classified;
     }
 
-    if (!res) {
-      throw new AppError("Gemini API request failed without response.", 502, "INTERNAL_ERROR");
-    }
+    throw new LLMError("Gemini API request failed without response", {
+      kind: "transient",
+      provider: this.name,
+      status: 502,
+    });
+  }
 
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{
-            text?: string;
-            functionCall?: { name: string; args?: unknown };
-            thoughtSignature?: string;
-            thought_signature?: string;
-          }>;
-        };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-      };
+  private buildFinalResponse(
+    model: string,
+    startedAt: number,
+    textChunks: string[],
+    calls: ToolCall[],
+    inputTokens: number,
+    outputTokens: number,
+    cachedInputTokens: number | undefined,
+    finishReason: string | undefined
+  ): LLMResponse {
+    const usage: TokenUsage = {
+      inputTokens,
+      outputTokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
+    const meta = {
+      provider: this.name,
+      model,
+      latencyMs: Date.now() - startedAt,
+      ...(finishReason !== undefined ? { finishReason } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    };
+
+    if (calls.length > 0) {
+      return {
+        type: "tool_calls",
+        content: textChunks.join(""),
+        calls,
+        usage,
+        ...meta,
+      };
+    }
+
+    return {
+      type: "final",
+      content: textChunks.join(""),
+      usage,
+      ...meta,
+    };
+  }
+
+  async generateResponse(request: LLMRequest): Promise<LLMResponse> {
+    const startedAt = Date.now();
+    const model = this.resolveModel(request);
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`;
+
+    const payloadJson = JSON.stringify(this.buildPayload(request));
+    const res = await this.fetchWithRetry(url, payloadJson, request.signal);
+    const data = (await res.json()) as GeminiResponsePayload;
 
     const parts = data.candidates?.[0]?.content?.parts ?? [];
-    const usage = {
-      inputTokens: data.usageMetadata?.promptTokenCount ?? 0,
-      outputTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
-    };
-
     const calls: ToolCall[] = [];
     const textChunks: string[] = [];
 
@@ -241,19 +341,103 @@ export class GeminiAdapter implements LLMProvider {
       }
     }
 
-    if (calls.length > 0) {
-      return {
-        type: "tool_calls",
-        content: textChunks.join(""),
-        calls,
-        usage,
-      };
+    return this.buildFinalResponse(
+      model,
+      startedAt,
+      textChunks,
+      calls,
+      data.usageMetadata?.promptTokenCount ?? 0,
+      data.usageMetadata?.candidatesTokenCount ?? 0,
+      data.usageMetadata?.cachedContentTokenCount,
+      data.candidates?.[0]?.finishReason
+    );
+  }
+
+  async *generateStream(request: LLMRequest): AsyncIterable<LLMStreamChunk> {
+    const startedAt = Date.now();
+    const model = this.resolveModel(request);
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:streamGenerateContent?alt=sse`;
+
+    const payloadJson = JSON.stringify(this.buildPayload(request));
+    const res = await this.fetchWithRetry(url, payloadJson, request.signal);
+
+    if (!res.body) {
+      throw new LLMError("Gemini API stream returned an empty body", {
+        kind: "transient",
+        provider: this.name,
+        status: 502,
+      });
     }
 
-    return {
-      type: "final",
-      content: textChunks.join(""),
-      usage,
+    const calls: ToolCall[] = [];
+    const textChunks: string[] = [];
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedInputTokens: number | undefined;
+    let finishReason: string | undefined;
+
+    try {
+      for await (const event of readSseEvents(res.body, request.signal)) {
+        let chunk: GeminiResponsePayload;
+        try {
+          chunk = JSON.parse(event.data) as GeminiResponsePayload;
+        } catch {
+          throw new LLMError("Gemini API stream returned malformed JSON", {
+            kind: "transient",
+            provider: this.name,
+            status: 502,
+          });
+        }
+
+        const candidate = chunk.candidates?.[0];
+        if (candidate?.finishReason !== undefined) {
+          finishReason = candidate.finishReason;
+        }
+        if (chunk.usageMetadata) {
+          if (chunk.usageMetadata.promptTokenCount !== undefined) {
+            inputTokens = chunk.usageMetadata.promptTokenCount;
+          }
+          if (chunk.usageMetadata.candidatesTokenCount !== undefined) {
+            outputTokens = chunk.usageMetadata.candidatesTokenCount;
+          }
+          if (chunk.usageMetadata.cachedContentTokenCount !== undefined) {
+            cachedInputTokens = chunk.usageMetadata.cachedContentTokenCount;
+          }
+        }
+
+        for (const part of candidate?.content?.parts ?? []) {
+          if (part.functionCall) {
+            const sig = part.thoughtSignature ?? part.thought_signature;
+            calls.push({
+              id: `call_${crypto.randomUUID().slice(0, 8)}`,
+              name: part.functionCall.name,
+              arguments: part.functionCall.args ?? {},
+              ...(sig ? { thoughtSignature: sig } : {}),
+            });
+          } else if (part.text) {
+            textChunks.push(part.text);
+            yield { type: "delta", text: part.text };
+          }
+        }
+      }
+    } catch (err: unknown) {
+      throw classifyThrownError(this.name, err, request.signal);
+    }
+
+    yield {
+      type: "done",
+      response: this.buildFinalResponse(
+        model,
+        startedAt,
+        textChunks,
+        calls,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        finishReason
+      ),
     };
   }
 }

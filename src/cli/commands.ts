@@ -101,10 +101,6 @@ export async function migrateLegacyEnvIfNeeded(
   cfg.agent.model.primary = `${prov}/${legacyEnv.LLM_MODEL || DEFAULT_MODEL_BY_PROVIDER[prov]}`;
   cfg.providers[prov].enabled = true;
   cfg.gateway.port = legacyEnv.GATEWAY_PORT;
-  cfg.budget.monthlyBudgetInr =
-    legacyEnv.MONTHLY_BUDGET_INR !== null && legacyEnv.MONTHLY_BUDGET_INR > 0
-      ? legacyEnv.MONTHLY_BUDGET_INR
-      : null;
   cfg.security.dryRun = legacyEnv.DRY_RUN;
 
   if (legacyEnv.LLM_API_KEY && prov !== "mock" && prov !== "ollama") {
@@ -324,7 +320,7 @@ export async function runConfigureCommand(
   const rl = readline.createInterface({ input, output });
   try {
     const cfg = await ctx.configService.load();
-    const sections = ["model", "gateway", "budget", "security", "telegram"] as const;
+    const sections = ["model", "gateway", "quota", "security", "telegram"] as const;
 
     if (!section) {
       console.log();
@@ -332,7 +328,7 @@ export async function runConfigureCommand(
         renderBox("7A Configure — Select Section", [
           `  ${tui.white("[1]")} model      ${tui.gray("Primary LLM & fallbacks")}`,
           `  ${tui.white("[2]")} gateway    ${tui.gray("Local WebSocket host/port")}`,
-          `  ${tui.white("[3]")} budget     ${tui.gray("Monthly INR spend cap")}`,
+          `  ${tui.white("[3]")} quota      ${tui.gray("Daily & per-turn token/request limits")}`,
           `  ${tui.white("[4]")} security   ${tui.gray("trusted/standard mode, dry-run & allowed folders")}`,
           `  ${tui.white("[5]")} telegram   ${tui.gray("Remote phone bot enable/disable & allowlist")}`,
         ])
@@ -368,14 +364,36 @@ export async function runConfigureCommand(
     } else if (section === "gateway") {
       const port = (await rl.question(`Gateway port [${cfg.gateway.port}]: `)).trim();
       if (port) cfg.gateway.port = Number(port);
-    } else if (section === "budget") {
-      const cap = (
-        await rl.question(
-          `Monthly INR budget cap (or 'null' to disable) [${cfg.budget.monthlyBudgetInr ?? "null"}]: `
-        )
-      ).trim();
-      if (cap === "null") cfg.budget.monthlyBudgetInr = null;
-      else if (cap) cfg.budget.monthlyBudgetInr = Number(cap);
+    } else if (section === "quota") {
+      const parseNullablePositiveInt = (raw: string): number | null | undefined => {
+        if (!raw) return undefined;
+        if (raw === "null") return null;
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          throw new AppError(
+            `Invalid quota value '${raw}'. Enter a positive integer or 'null'.`,
+            400,
+            "VALIDATION_ERROR"
+          );
+        }
+        return parsed;
+      };
+      const dailyTok = parseNullablePositiveInt(
+        (await rl.question(`Daily max tokens (or 'null') [${cfg.quota.dailyMaxTokens ?? "null"}]: `)).trim()
+      );
+      if (dailyTok !== undefined) cfg.quota.dailyMaxTokens = dailyTok;
+      const dailyReq = parseNullablePositiveInt(
+        (await rl.question(`Daily max requests (or 'null') [${cfg.quota.dailyMaxRequests ?? "null"}]: `)).trim()
+      );
+      if (dailyReq !== undefined) cfg.quota.dailyMaxRequests = dailyReq;
+      const turnTok = parseNullablePositiveInt(
+        (await rl.question(`Per-turn max tokens (or 'null') [${cfg.quota.perTurnMaxTokens ?? "null"}]: `)).trim()
+      );
+      if (turnTok !== undefined) cfg.quota.perTurnMaxTokens = turnTok;
+      const turnSteps = parseNullablePositiveInt(
+        (await rl.question(`Per-turn max steps (or 'null') [${cfg.quota.perTurnMaxSteps ?? "null"}]: `)).trim()
+      );
+      if (turnSteps !== undefined) cfg.quota.perTurnMaxSteps = turnSteps;
     } else if (section === "security") {
       const mode = (
         await rl.question(`Permission mode (trusted/standard) [${cfg.security.permissionMode}]: `)
@@ -414,7 +432,7 @@ export async function runConfigureCommand(
       }
     } else {
       throw new AppError(
-        `Unknown section '${section}'. Choose: model, gateway, budget, security, telegram.`,
+        `Unknown section '${section}'. Choose: model, gateway, quota, security, telegram.`,
         400,
         "VALIDATION_ERROR"
       );
@@ -656,11 +674,8 @@ export async function runStatusCommand(
       { label: "Memories", value: `${tui.green(String(facts.length))} facts in MEMORY.md` },
       { label: "Sessions", value: `${tui.white(String(sessionCount))} transcript files` },
       {
-        label: "Budget Cap",
-        value:
-          cfg.budget.monthlyBudgetInr !== null
-            ? tui.white(`₹${cfg.budget.monthlyBudgetInr.toFixed(2)}/mo`)
-            : tui.gray("unlimited"),
+        label: "Quota",
+        value: `${tui.white(cfg.quota.dailyMaxTokens !== null ? `${cfg.quota.dailyMaxTokens} tok/day` : "unlimited tok/day")} · ${tui.white(cfg.quota.dailyMaxRequests !== null ? `${cfg.quota.dailyMaxRequests} req/day` : "unlimited req/day")}`,
       },
       {
         label: "Security",
@@ -668,7 +683,7 @@ export async function runStatusCommand(
       },
       {
         label: "Today",
-        value: `${tui.white(String(stats.agentTurns))} turns · ${tui.white(String(stats.totalTokens))} tokens · ${tui.green(`₹${stats.estimatedCostInr.toFixed(2)}`)}`,
+        value: `${tui.white(String(stats.agentTurns))} turns · ${tui.white(String(stats.totalTokens))} tokens · ${tui.white(String(stats.totalRequests))} req`,
       },
     ],
     "Run `7a chat` to connect or `7a gateway start` if offline",
@@ -741,6 +756,35 @@ export async function runMemoryCliCommand(
       return hits
         .map((h, i) => `${i + 1}. [${h.ref}] (imp=${h.importance}, score=${h.score.toFixed(2)}) ${h.text}`)
         .join("\n");
+    }
+
+    if (sub === "pending") {
+      const pending = await memoryFile.listPending();
+      if (pending.length === 0) return "No pending memory facts.";
+      return pending
+        .map((f) => `- [${f.id}] (${f.category}, imp=${f.importance}) ${f.text}`)
+        .join("\n");
+    }
+
+    if (sub === "approve") {
+      const id = args[1]?.trim();
+      if (!id) throw new AppError("Usage: 7a memory approve <id>", 400, "VALIDATION_ERROR");
+      const approved = await memoryFile.approvePending(id);
+      if (!approved) {
+        throw new AppError(`Pending memory fact '${id}' not found.`, 404, "NOT_FOUND");
+      }
+      sqlite.upsertFact(approved, "MEMORY.md");
+      return `✅ Approved memory fact [${approved.id}] into MEMORY.md and indexed it.`;
+    }
+
+    if (sub === "reject") {
+      const id = args[1]?.trim();
+      if (!id) throw new AppError("Usage: 7a memory reject <id>", 400, "VALIDATION_ERROR");
+      const removed = await memoryFile.rejectPending(id);
+      if (!removed) {
+        throw new AppError(`Pending memory fact '${id}' not found.`, 404, "NOT_FOUND");
+      }
+      return `🗑️ Rejected pending memory fact [${id}].`;
     }
 
     const [facts, pending] = await Promise.all([memoryFile.listFacts(), memoryFile.listPending()]);
@@ -843,13 +887,51 @@ export async function runCronCliCommand(
     return removed ? `✅ Removed cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
   }
 
+  if (sub === "pause") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron pause <id|name>", 400, "VALIDATION_ERROR");
+    const paused = await cron.pause(idOrName);
+    return paused ? `⏸ Paused cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
+  }
+
+  if (sub === "resume") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron resume <id|name>", 400, "VALIDATION_ERROR");
+    const resumed = await cron.resume(idOrName);
+    return resumed ? `▶ Resumed cron job '${idOrName}'.` : `⚠️ Cron job '${idOrName}' not found.`;
+  }
+
+  if (sub === "run-now") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron run-now <id|name>", 400, "VALIDATION_ERROR");
+    const jobs = await cron.list();
+    const target = jobs.find((j) => j.id === idOrName || j.name === idOrName);
+    if (!target) return `⚠️ Cron job '${idOrName}' not found.`;
+    return `ℹ️ Job '${target.name}' (${target.id}) is configured. Triggering immediate runs requires the running daemon.`;
+  }
+
+  if (sub === "history") {
+    const idOrName = args[1];
+    if (!idOrName) throw new AppError("Usage: 7a cron history <id|name>", 400, "VALIDATION_ERROR");
+    const history = await cron.history(idOrName);
+    if (history === null) return `⚠️ Cron job '${idOrName}' not found.`;
+    if (history.length === 0) return `No run history recorded for cron job '${idOrName}'.`;
+    return renderBox(
+      `7A Cron History (${idOrName})`,
+      history.map(
+        (h) =>
+          `${tui.gray(h.ts.slice(0, 19))} [${h.status}] ${tui.gray(`${h.durationMs}ms`)}${h.error ? ` ${tui.red(h.error)}` : ""}`
+      )
+    );
+  }
+
   const jobs = await cron.list();
   if (jobs.length === 0) return "No scheduled cron jobs configured.";
   return renderBox(
     "7A Scheduled Cron Jobs",
     jobs.map(
       (j) =>
-        `${tui.white(j.id)} (${tui.white(j.name)}) ${tui.green(`[${j.schedule}]`)} ${tui.gray(`runs=${j.runCount} last=${j.lastStatus ?? "never"}`)}`
+        `${tui.white(j.id)} (${tui.white(j.name)}) ${tui.green(`[${j.schedule}]`)} ${j.enabled ? "" : tui.gray("[paused] ")}${tui.gray(`runs=${j.runCount} last=${j.lastStatus ?? "never"}`)}`
     ),
     'Add job: 7a cron add <name> "@every 30m" "<prompt>"'
   );

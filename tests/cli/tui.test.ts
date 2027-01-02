@@ -71,7 +71,9 @@ describe("7A Minimal Architectural Terminal UI", () => {
 
     const permBox = stripAnsi(renderPermissionBox("run_command", { command: "npm test" }));
     expect(permBox).toContain("┌─ Permission Required");
-    expect(permBox).toContain("⚠ PermissionService: Allow run_command 'npm test'? [y/N]");
+    expect(permBox).toContain(
+      "⚠ PermissionService: Allow run_command 'npm test'? [y] once  [a] session  [N] deny"
+    );
     expect(permBox).toContain("└──");
   });
 

@@ -28,9 +28,51 @@ describe("parseClientFrame", () => {
 
   it("throws VALIDATION_ERROR AppError on unknown frame type or empty text", () => {
     expect(() => parseClientFrame('{"type":"hack"}')).toThrow(AppError);
-    expect(()=> parseClientFrame('{"type": "message", "sessionId": "s_01", text: "" }')).toThrow(AppError);
-    // TODO: Assert that empty text in a message frame:
-    // JSON.stringify({ type: "message", sessionId: "s_01", text: "" })
-    // also throws AppError with code "VALIDATION_ERROR"
+    expect(() =>
+      parseClientFrame(JSON.stringify({ type: "message", sessionId: "s_01", text: "" }))
+    ).toThrow(AppError);
+  });
+
+  it("enforces strict sessionId allowlist and max message text length", () => {
+    for (const badId of ["cron:abc", "../escape", "has space", "a".repeat(65), "semi;colon"]) {
+      expect(() =>
+        parseClientFrame(JSON.stringify({ type: "message", sessionId: badId, text: "hi" }))
+      ).toThrow(AppError);
+      expect(() =>
+        parseClientFrame(JSON.stringify({ type: "history", sessionId: badId }))
+      ).toThrow(AppError);
+      expect(() =>
+        parseClientFrame(JSON.stringify({ type: "stop", sessionId: badId }))
+      ).toThrow(AppError);
+    }
+
+    expect(() =>
+      parseClientFrame(
+        JSON.stringify({ type: "message", sessionId: "s_valid-01", text: "x".repeat(32_769) })
+      )
+    ).toThrow(AppError);
+    expect(
+      parseClientFrame(
+        JSON.stringify({ type: "message", sessionId: "cron_abc123", text: "ok" })
+      )
+    ).toEqual({ type: "message", sessionId: "cron_abc123", text: "ok" });
+  });
+
+  it("parses tools_list requestId and pending memory review frames", () => {
+    expect(parseClientFrame(JSON.stringify({ type: "tools_list", requestId: "req_1" }))).toEqual({
+      type: "tools_list",
+      requestId: "req_1",
+    });
+    expect(
+      parseClientFrame(JSON.stringify({ type: "pending_list", requestId: "req_2" }))
+    ).toEqual({ type: "pending_list", requestId: "req_2" });
+    expect(
+      parseClientFrame(
+        JSON.stringify({ type: "pending_approve", id: "m_1234", requestId: "req_3" })
+      )
+    ).toEqual({ type: "pending_approve", id: "m_1234", requestId: "req_3" });
+    expect(
+      parseClientFrame(JSON.stringify({ type: "pending_reject", id: "m_1234" }))
+    ).toEqual({ type: "pending_reject", id: "m_1234" });
   });
 });

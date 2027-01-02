@@ -1,6 +1,6 @@
 # 7A — Local-First Personal AI Agent
 
-**7A** is an autonomous, local-first personal AI agent daemon engineered from scratch in **Node.js** and **strict TypeScript**. Inspired by a childhood Redmi 7A smartphone, it treats LLMs as replaceable brains while enforcing deterministic security, memory integrity, and concurrency in application code:
+**7A** (`7a-agent` v0.1.1) is a local-first personal AI agent daemon written in **Node.js** (`>=20.12.0`) and **strict TypeScript** (ESM). It keeps LLM providers replaceable while enforcing permissions, concurrency, memory integrity, and token/step limits in application code:
 
 > *The LLM decides what should happen. The application decides what is actually allowed to happen.*
 
@@ -8,19 +8,21 @@
 
 ---
 
-## System Architecture
+## Architecture
+
+7A separates its core runtime behind TypeScript interfaces (`LLMProvider`, `ToolRegistry`, `MemoryStore`, and `Gateway`), connected through a loopback-only (`127.0.0.1`) WebSocket gateway and a per-session FIFO `LaneQueue`.
 
 ```text
-                CLI (7a chat) · Cron Scheduler · Future Web / TG
+    Terminal UI (7a tui / 7a chat) · Web UI (7a ui) · Telegram · Cron
                                    │
                                    ▼
                 ┌─────────────────────────────────────┐
-                │   Gateway Daemon (127.0.0.1 WS)     │
-                │   timingSafeEqual Token + Origin    │
+                │   GatewayServer (127.0.0.1 WS/HTTP) │
+                │   timingSafeEqual token + Host/Orig │
                 └──────────────────┬──────────────────┘
                                    │
                     ┌──────────────┴──────────────┐
-                    │ (message)                   │ (stop / confirm bypass)
+                    │ (turn)                      │ (stop / confirm bypass)
                     ▼                             ▼
         ┌─────────────────────┐       ┌─────────────────────┐
         │   LaneQueue (FIFO)  │       │ KillSwitch / Confirm│
@@ -29,98 +31,150 @@
                    │                             │
                    └──────────────┬──────────────┘
                                   ▼
-                    ┌───────────────────────────┐
-                    │         AgentLoop         │
-                    │  (Pre-Compaction Flush)   │
-                    └─────────────┬─────────────┘
+              ┌───────────────────────────────────────┐
+              │               AgentLoop               │
+              │  RepeatDetector · QuotaGuard · Taint  │
+              │        Pre-Compaction Flush           │
+              └───────────────────┬───────────────────┘
                                   │
        ┌──────────────────────────┼──────────────────────────┐
        ▼                          ▼                          ▼
-Workspace Memory          Multi-Provider LLM           Tools & Skills
- • SOUL.md / USER.md      • Claude (Anthropic)         • ToolRegistry (Zod)
- • MEMORY.md (atomic)     • GPT / OpenRouter / Groq    • SKILL.md + skills.lock
- • MEMORY.pending.md      • Gemini & Local Ollama      • sessions_spawn (depth=1)
- • sessions/*.jsonl       • FallbackLLMProvider        • Windows OS & read_file
- • index.sqlite (FTS5+RRF)
+   MemoryStore               LLMProvider               ToolRegistry
+ • SOUL.md / USER.md      • Gemini / Anthropic      • Zod-validated tools
+ • MEMORY.md (atomic)     • OpenAI / OpenRouter     • ToolResultEnvelope
+ • MEMORY.pending.md      • Groq / Ollama / Mock    • SKILL.md + skills.lock
+ • sessions/*.jsonl       • FallbackLLMProvider     • plans.json (persistent)
+ • index.sqlite (FTS5+RRF)  (classify, CB, stream,  • Stdio JSON-RPC MCP
+                             prompt caching)        • sessions_spawn
 ```
+
+State is stored per user under `~/.7a/` (or `~/.7a-<profile>` when `--profile <name>` / `-p <name>` is passed), keeping configuration (`~/.7a/7a.json`) separate from credentials and the gateway token (`paths.tokenPath`).
 
 ---
 
-## Install & Quick Start (`~/.7a/` per-user data)
+## Security & Harness Controls
 
-Install globally from npm (each user's config, API keys, memories, transcripts, and SQLite index stay completely private inside their own `~/.7a/` home folder):
-
-```powershell
-npm install -g 7a-agent
-7a launch          # Configure LLM provider, API key & profile (~/.7a/7a.json)
-7a gateway start   # Start local 127.0.0.1 daemon (Terminal 1)
-7a chat            # Open interactive terminal UI (Terminal 2)
-```
-
-Or run from source during development:
-
-```powershell
-npm install
-npm run build
-npm link           # Exposes the global `7a` command in your terminal!
-```
-
-7A separates persistent runtime configuration (`~/.7a/7a.json`, mode `0600`) from isolated credentials (`~/.7a/credentials.json`, mode `0600`), and supports isolated profiles via `--profile <name>` (`-p <name>`).
-
-### CLI Commands
-
-- **Launch Interactive Setup Wizard:**
-  ```powershell
-  7a launch                   # Choose Claude/GPT/Gemini/OpenRouter/Groq/Ollama + test live
-  7a launch --baseline        # Non-interactive default config creation
-  ```
-- **Remote Phone Control (Telegram):**
-  ```powershell
-  7a telegram setup           # Save @BotFather token & authorize your Telegram ID
-  7a telegram allow <id>      # Authorize a numeric Telegram user ID
-  7a telegram status          # Check bot token & allowlist status
-  ```
-- **Switch Models & Configure Fallback Chains (`provider/model`):**
-  ```powershell
-  7a models list
-  7a models set anthropic/claude-3-7-sonnet-latest
-  7a models fallbacks openai/gpt-4o ollama/llama3.2
-  ```
-- **Configure Sections & Dot-Paths:**
-  ```powershell
-  7a configure --section model
-  7a config set gateway.port 7171
-  7a config get
-  ```
-- **Gateway, Chat & Diagnostics:**
-  ```powershell
-  7a gateway start            # Start 127.0.0.1 WebSocket gateway + cron + Telegram
-  7a gateway status           # Check gateway connectivity & active model
-  7a chat                     # Full-viewport TUI (pinned top bar & bottom > _ prompt)
-  7a chat -q "What time is it?"   # Run a single one-shot query and exit
-  ```
-- **22 Built-In Tools & 4 Starter Skills:**
-  - **Web:** `web_search`, `web_fetch` (SSRF-guarded)
-  - **Local Files & Code AST:** `list_dir`, `search_files`, `find_symbols` (TypeScript AST), `read_file`, `write_file`, `edit_file`, `delete_file`
-  - **OS, Shell & Processes:** `get_current_time`, `get_system_info`, `run_command` (`HIGH`), `run_background`, `check_processes`, `stop_background`, `open_app`, `open_url`
-  - **Memory, Planning, Skills & Automation:** `remember`, `recall_memory`, `forget_memory`, `manage_plan`, `manage_cron`, `load_skill`, `sessions_spawn`
-- **Memory, Skills, Sessions, Cron, Logs & Diagnostics:**
-  ```powershell
-  7a status [--json]          # System health, gateway status, memories & today's spend
-  7a doctor                   # Verify config, token, API keys, Ollama, & SQLite FTS5
-  7a memory status | search "<q>" | index
-  7a skills list | info <name> | approve <name>
-  7a sessions list | show <id>
-  7a cron list | add <name> "@every 30m" "<prompt>" | remove <id>
-  7a logs [--tail 20]
-  7a stats [YYYY-MM-DD|all]
-  ```
+- **Default `permissionMode: "standard"`**: Risky tool calls require explicit user approval (`[y] once`, `[a] session` scoped session grant, or `[N] deny`). `"trusted"` mode remains configurable via `security.permissionMode`.
+- **KillSwitch recovery**: `/stop` (or `^C` / Web UI stop action) bypasses `LaneQueue` to abort an active turn immediately and return the session to a clean state.
+- **ToolResultEnvelope sanitization**: Tool outputs are wrapped and sanitized before returning to the model context.
+- **Cross-turn untrusted taint boundaries**: Untrusted external content (such as web fetches) taints downstream context across turns so injected instructions cannot silently escalate into privileged writes or actions.
+- **RepeatDetector oscillation halts**: Detects repeated identical or oscillating tool-call patterns and halts runaway loops.
+- **Token & Turn `QuotaGuard`**: Tracks raw input/output tokens and request counts per provider and day with hard circuit breakers—zero hardcoded currency pricing. Defaults in `7a.json`:
+  - `quota.dailyMaxTokens`: `200000`
+  - `quota.dailyMaxRequests`: `500`
+  - `quota.perTurnMaxTokens`: `50000`
+  - `quota.perTurnMaxSteps`: `25`
+- **Loopback isolation & auth**: `7a ui` refuses non-loopback `gateway.host` values (must be `127.0.0.1`, `localhost`, or `::1`). Static UI assets use `fs.realpath` containment checks and strict CSP/security headers; HTTP `/api/*` and WebSocket upgrades validate loopback origin/host and authenticate with timing-safe token comparison.
+- **Redacted audit log**: Runtime actions are written to `audit.jsonl` via `createRedactedLogger()`.
 
 ---
 
-## Running the Automated Test Suite
+## Interfaces
 
-All unit, integration, and security tests run offline with `MockLLMProvider` and mocked HTTP/OS adapters:
-```powershell
-npm test
+All interactive surfaces act as thin clients over the Gateway protocol (`src/daemon/protocol.ts`) with no duplicated `AgentLoop` logic.
+
+- **Terminal UI (`7a tui` / `7a chat`)**:
+  - Live streaming responses (`assistant_delta` / `assistant_final`), compact tool status lines, inline 3-way approval prompts (`[y] once  [a] session  [N] deny`), and live `QuotaGuard` token/provider telemetry.
+  - Slash commands: `/help`, `/status`, `/sessions`, `/skills`, `/compact`, `/stop`, `/exit` (`/quit`).
+  - One-shot mode: `7a chat -q "<query>" [-s <session>]`.
+- **Local Web UI (`7a ui`)**:
+  - Self-contained frontend compiled from `src/ui/` into `dist/ui/` and served by the loopback Gateway (`127.0.0.1:<port>`).
+  - Session-token auth (tab-scoped), multi-session sidebar, streaming chat with inline tool-approval controls, live `MEMORY.md` / `SOUL.md` / Plan / Cron inspector, `QuotaGuard` token stats, and XSS-sanitized Markdown and tool-output rendering (`src/ui/sanitize.ts`).
+- **Telegram channel**:
+  - Long-polling remote control gated by an explicit numeric user-ID allowlist (`channels.telegram.enabled`, `channels.telegram.allowedUserIds`, `channels.telegram.pollTimeoutSec`).
+
+---
+
+## Resilience, Memory & Extensibility
+
+- **`FallbackLLMProvider` (`src/llm/fallback.provider.ts`)**: Multi-provider failover across `gemini`, `anthropic`, `openai`, `openrouter`, `groq`, `ollama`, and `mock` with HTTP error classification, per-provider circuit breakers, SSE streaming, and prompt caching.
+- **Hybrid memory (`src/workspace/`)**: Atomic Markdown storage (`MEMORY.md`, `MEMORY.pending.md`, `SOUL.md`, `USER.md`) indexed in SQLite (`index.sqlite`) with FTS5 + Reciprocal Rank Fusion (RRF) hybrid search, plus pre-compaction memory flushes.
+- **Persistent plans (`src/tools/builtins/plan.tool.ts`)**: Multi-step plans persisted to `plans.json` in the workspace directory.
+- **Skills (`src/skills/`)**: Workspace `SKILL.md` bundles pinned with SHA-256 hashes in `skills.lock`.
+- **Zero-new-dependency MCP adapter (`src/mcp/mcp-client.ts`)**: `McpStdioClient` speaks JSON-RPC 2.0 over stdio with timeouts and `AbortSignal` cancellation using Node built-ins only.
+- **Cron scheduler (`src/daemon/cron.ts`)**: Scheduled autonomous prompts managed via `7a cron` or the `manage_cron` tool.
+
+---
+
+## CLI Reference
+
+```bash
+# Setup & configuration
+7a launch [--baseline]                       # Interactive setup wizard (or default config)
+7a configure [--section <name>]              # Configure model, gateway, quota, security, telegram
+7a config get | set <path> <value>           # Inspect or update ~/.7a/7a.json
+7a models list | set <provider/model>        # Manage provider/model refs
+7a doctor                                    # Verify config, API keys, Ollama & SQLite health
+
+# Gateway & interfaces
+7a gateway [start|status]                    # Start or check the 127.0.0.1 WebSocket daemon
+7a chat [-q "<query>"] [-s <session>]        # Interactive TUI chat or one-shot query
+7a tui [-s <session>]                        # Interactive TUI console (alias of chat)
+7a ui                                        # Start loopback-only Gateway + local Web UI
+
+# Inspection & operations
+7a status [--json]                           # Overview of gateway, models, memory, and quota
+7a sessions [list|show <id>]                 # Inspect conversation transcripts
+7a memory [status|search <q>|index]          # Query or rebuild MEMORY.md + index.sqlite
+7a skills [list|info|approve <name>]         # Inspect or SHA-256 pin workspace skills
+7a cron [list|add|remove]                    # Manage scheduled autonomous agent prompts
+7a telegram [setup|allow <id>|status]        # Control 7A via Telegram
+7a logs [--tail <n>]                         # Inspect recent redacted audit.jsonl entries
+7a stats [YYYY-MM-DD|all]                    # Show turns, tools, tokens, and requests
 ```
+
+Global flag: `--profile <name>` (`-p <name>`) isolates state to `~/.7a-<name>`.
+
+### Configuration Keys (`~/.7a/7a.json`)
+
+| Section | Key | Default |
+|---|---|---|
+| `agent` | `workspace` | `"~/.7a/workspace"` |
+| `agent` | `model.primary` | `"gemini/gemini-2.5-flash"` |
+| `agent` | `model.fallbacks` | `[]` |
+| `agent` | `compactionModel` | unset (optional) |
+| `agent` | `maxIterations` | `25` |
+| `providers` | `gemini`, `anthropic`, `openai`, `openrouter`, `groq`, `ollama`, `mock` | `mock.enabled: true`, others `false` |
+| `gateway` | `host` / `port` | `"127.0.0.1"` / `7171` |
+| `quota` | `dailyMaxTokens` / `dailyMaxRequests` | `200000` / `500` |
+| `quota` | `perTurnMaxTokens` / `perTurnMaxSteps` | `50000` / `25` |
+| `security` | `permissionMode` | `"standard"` (`"standard" \| "trusted"`) |
+| `security` | `dryRun` | `false` |
+| `security` | `allowedPaths` | `~/.7a/workspace`, Desktop, OneDrive/Desktop, Documents, Downloads |
+| `security` | `shellEnvAllowlist` | `[]` |
+| `channels` | `telegram.enabled` / `allowedUserIds` / `pollTimeoutSec` | `false` / `[]` / `25` |
+
+---
+
+## Development & Verification
+
+```bash
+npm ci
+npm run build     # tsc && node scripts/build-ui.mjs (compiles backend + dist/ui/)
+npm test          # vitest run (48/48 test files, 234/234 tests)
+npm run evals     # vitest run tests/evals/harness.test.ts
+```
+
+The test suite runs offline using `MockLLMProvider` and mocked adapters, including 8 deterministic replayable trajectory evals in `evals/trajectories.ts`:
+
+1. `tool-selection`
+2. `pre-compaction-memory-flush`
+3. `standard-permission-and-session-grant`
+4. `cross-turn-untrusted-taint`
+5. `repeat-detector-oscillation`
+6. `quota-guard-circuit-breakers`
+7. `kill-switch-recovery`
+8. `fallback-llm-failover`
+
+### Useful npm scripts
+
+| Script | Command |
+|---|---|
+| `npm run build` | `tsc && node scripts/build-ui.mjs` |
+| `npm test` | `vitest run` |
+| `npm run evals` | `vitest run tests/evals/harness.test.ts` |
+| `npm run daemon` | `node dist/index.js gateway start` |
+| `npm run tui` | `node dist/index.js tui` |
+| `npm run ui` | `node dist/index.js ui` |
+| `npm run doctor` | `node dist/index.js doctor` |
+| `npm run stats` | `node dist/index.js stats` |

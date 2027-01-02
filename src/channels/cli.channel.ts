@@ -25,6 +25,48 @@ export interface CliChannelOptions {
   model?: string;
 }
 
+export interface ConfirmationDecision {
+  approved: boolean;
+  scope: "once" | "session";
+}
+
+export interface QuotaTelemetryInput {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number | undefined;
+  requests: number;
+  provider?: string | undefined;
+}
+
+export function parseConfirmationDecision(raw: string): ConfirmationDecision {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "y" || normalized === "yes") {
+    return { approved: true, scope: "once" };
+  }
+  if (
+    normalized === "a" ||
+    normalized === "allow" ||
+    normalized === "s" ||
+    normalized === "session"
+  ) {
+    return { approved: true, scope: "session" };
+  }
+  return { approved: false, scope: "once" };
+}
+
+export function formatQuotaTelemetry(input: QuotaTelemetryInput): string {
+  const totalTokens = input.inputTokens + input.outputTokens;
+  const parts: string[] = [`${totalTokens.toLocaleString("en-US")} tok`];
+  if (input.cachedInputTokens !== undefined && input.cachedInputTokens > 0) {
+    parts.push(`${input.cachedInputTokens.toLocaleString("en-US")} cached`);
+  }
+  parts.push(`${input.requests.toLocaleString("en-US")} req`);
+  if (input.provider) {
+    parts.push(input.provider);
+  }
+  return parts.join(" · ");
+}
+
 export class CliChannel implements ChannelAdapter {
   public readonly channel = "cli" as const;
   private ws: WebSocket | null = null;
@@ -34,6 +76,14 @@ export class CliChannel implements ChannelAdapter {
   private pendingConfirmationId: string | null = null;
   private waitingForTurn = false;
   private turnHeaderPrinted = false;
+  private streamedDeltaText = "";
+  private streamedLineBuffer = "";
+  private hasStreamedDelta = false;
+  private totalInputTokens = 0;
+  private totalOutputTokens = 0;
+  private totalCachedInputTokens = 0;
+  private totalRequests = 0;
+  private lastProvider: string | undefined;
   private readonly spinner = new Spinner(output);
 
   constructor(private readonly options: CliChannelOptions) {
@@ -84,6 +134,22 @@ export class CliChannel implements ChannelAdapter {
     this.rl.prompt(true);
   }
 
+  private currentQuotaLine(): string {
+    return formatQuotaTelemetry({
+      inputTokens: this.totalInputTokens,
+      outputTokens: this.totalOutputTokens,
+      cachedInputTokens: this.totalCachedInputTokens,
+      requests: this.totalRequests,
+      provider: this.lastProvider,
+    });
+  }
+
+  private resetStreamState(): void {
+    this.streamedDeltaText = "";
+    this.streamedLineBuffer = "";
+    this.hasStreamedDelta = false;
+  }
+
   private printHelpCard(): void {
     this.emitFeed(
       [
@@ -92,7 +158,10 @@ export class CliChannel implements ChannelAdapter {
           "7A Commands & Shortcuts",
           [
             `${tui.cyan("/help".padEnd(16))} Show commands (^G)`,
-            `${tui.cyan("/status".padEnd(16))} Show session & gateway settings (^S)`,
+            `${tui.cyan("/status".padEnd(16))} Show session, gateway & quota telemetry (^S)`,
+            `${tui.cyan("/sessions".padEnd(16))} List stored sessions on gateway`,
+            `${tui.cyan("/skills".padEnd(16))} List workspace skills & pin status`,
+            `${tui.cyan("/compact".padEnd(16))} Trigger memory compaction for active session`,
             `${tui.cyan("/tools".padEnd(16))} List registered tools on gateway`,
             `${tui.cyan("/history".padEnd(16))} Show recent messages in session`,
             `${tui.cyan("/session <id>".padEnd(16))} Switch conversation session`,
@@ -177,15 +246,25 @@ export class CliChannel implements ChannelAdapter {
         if (this.pendingConfirmationId) {
           const confirmationId = this.pendingConfirmationId;
           this.pendingConfirmationId = null;
-          const approved = line.toLowerCase() === "yes" || line.toLowerCase() === "y";
-          this.ws?.send(JSON.stringify({ type: "confirm", confirmationId, approved }));
+          const decision = parseConfirmationDecision(line);
+          this.ws?.send(
+            JSON.stringify({
+              type: "confirm",
+              confirmationId,
+              approved: decision.approved,
+              scope: decision.scope,
+            })
+          );
           this.dock?.setConfirmationMode(false);
           if (!this.dock) this.rl?.setPrompt(this.userPromptText());
-          this.emitFeed(
-            `${tui.hairline("│")}   ${approved ? tui.green("✓ Approved") : tui.red("✗ Denied")}`
-          );
+          const label = !decision.approved
+            ? tui.red("✗ Denied")
+            : decision.scope === "session"
+              ? tui.green("✓ Allowed for session")
+              : tui.green("✓ Approved once");
+          this.emitFeed(`${tui.hairline("│")}   ${label}`);
           if (this.waitingForTurn) {
-            setBusy(true, approved ? "Executing approved tool..." : "Cancelling action...");
+            setBusy(true, decision.approved ? "Executing approved tool..." : "Cancelling action...");
           }
           return;
         }
@@ -208,9 +287,27 @@ export class CliChannel implements ChannelAdapter {
 
         if (line === "/status") {
           this.emitFeed(
-            `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}\n`
+            `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}  ${tui.hairline("|")}  ${tui.gray("quota:")} ${tui.white(this.currentQuotaLine())}\n`
           );
-          if (!this.waitingForTurn && !this.dock) this.showFallbackPrompt();
+          this.ws?.send(JSON.stringify({ type: "status" }));
+          return;
+        }
+
+        if (line === "/sessions") {
+          setBusy(true, "Loading sessions...");
+          this.ws?.send(JSON.stringify({ type: "sessions_list" }));
+          return;
+        }
+
+        if (line === "/skills") {
+          setBusy(true, "Loading skills...");
+          this.ws?.send(JSON.stringify({ type: "skills_list" }));
+          return;
+        }
+
+        if (line === "/compact") {
+          setBusy(true, "Compacting session...");
+          this.ws?.send(JSON.stringify({ type: "compact", sessionId: this.sessionId }));
           return;
         }
 
@@ -277,6 +374,7 @@ export class CliChannel implements ChannelAdapter {
         this.emitFeed(`\n${renderUserTurn(line, "just now")}`);
         this.waitingForTurn = true;
         this.turnHeaderPrinted = false;
+        this.resetStreamState();
         ensureTurnHeader();
         setBusy(true, "Thinking...");
         this.ws?.send(
@@ -309,6 +407,44 @@ export class CliChannel implements ChannelAdapter {
           return;
         }
 
+        if (frame.type === "turn_started") {
+          this.resetStreamState();
+          return;
+        }
+
+        if (frame.type === "assistant_delta") {
+          const bar = tui.hairline("│");
+          ensureTurnHeader();
+          if (!this.hasStreamedDelta) {
+            this.hasStreamedDelta = true;
+            if (!this.dock) {
+              this.spinner.pause();
+              output.write(`${bar}\n${bar} `);
+            }
+          }
+          this.streamedDeltaText += frame.text;
+          if (this.dock) {
+            this.streamedLineBuffer += frame.text;
+            const lines = this.streamedLineBuffer.split(/\r?\n/);
+            this.streamedLineBuffer = lines.pop() ?? "";
+            for (const completedLine of lines) {
+              this.dock.printFeed(`${bar} ${completedLine}`);
+            }
+          } else {
+            output.write(frame.text.replace(/\r?\n/g, `\n${bar} `));
+          }
+          return;
+        }
+
+        if (frame.type === "llm_usage") {
+          this.totalInputTokens += frame.inputTokens;
+          this.totalOutputTokens += frame.outputTokens;
+          this.totalCachedInputTokens += frame.cachedInputTokens ?? 0;
+          this.totalRequests += 1;
+          if (frame.provider) this.lastProvider = frame.provider;
+          return;
+        }
+
         if (frame.type === "tool_event") {
           ensureTurnHeader();
           if (frame.status === "started") {
@@ -335,7 +471,7 @@ export class CliChannel implements ChannelAdapter {
           if (this.dock) {
             this.dock.setConfirmationMode(true);
           } else {
-            this.rl?.setPrompt(`${tui.amber("y/N >")} `);
+            this.rl?.setPrompt(`${tui.amber("y/a/N >")} `);
             this.rl?.prompt(true);
           }
           return;
@@ -348,12 +484,84 @@ export class CliChannel implements ChannelAdapter {
           setBusy(false);
           ensureTurnHeader();
           const bar = tui.hairline("│");
-          const formattedBody = formatMarkdownTerminal(frame.text)
-            .split(/\r?\n/)
-            .map((l) => `${bar} ${l}`)
-            .join("\n");
-          this.emitFeed(`${bar}\n${formattedBody}\n`);
+          if (this.hasStreamedDelta && this.streamedDeltaText === frame.text) {
+            if (this.dock) {
+              if (this.streamedLineBuffer.length > 0) {
+                this.dock.printFeed(`${bar} ${this.streamedLineBuffer}`);
+              }
+            } else {
+              output.write("\n");
+            }
+          } else {
+            if (this.hasStreamedDelta && !this.dock) {
+              output.write("\n");
+            }
+            const formattedBody = formatMarkdownTerminal(frame.text)
+              .split(/\r?\n/)
+              .map((l) => `${bar} ${l}`)
+              .join("\n");
+            this.emitFeed(`${bar}\n${formattedBody}`);
+          }
+          if (this.totalRequests > 0) {
+            this.emitFeed(`${bar} ${tui.gray(this.currentQuotaLine())}\n`);
+          }
+          this.resetStreamState();
           this.turnHeaderPrinted = false;
+          if (!this.dock) this.showFallbackPrompt();
+          return;
+        }
+
+        if (frame.type === "status_result") {
+          setBusy(false);
+          const s = frame.status;
+          const rows = [
+            `${tui.gray("Model".padEnd(14))} ${tui.white(String(s.modelName ?? this.options.model ?? "default"))}`,
+            `${tui.gray("Permissions".padEnd(14))} ${tui.white(String(s.permissionMode ?? "standard"))}`,
+            `${tui.gray("Active Turns".padEnd(14))} ${tui.white(String(s.activeTurns ?? 0))}`,
+            `${tui.gray("Session Quota".padEnd(14))} ${tui.white(this.currentQuotaLine())}`,
+          ];
+          this.emitFeed(["", renderBox("Gateway Status", rows), ""].join("\n"));
+          if (!this.dock) this.showFallbackPrompt();
+          return;
+        }
+
+        if (frame.type === "sessions_result") {
+          setBusy(false);
+          if (frame.sessions.length === 0) {
+            this.emitFeed(tui.gray("\nNo sessions recorded yet.\n"));
+          } else {
+            const rows = frame.sessions.map(
+              (s) =>
+                `${tui.white(s.sessionId.padEnd(20))} ${tui.gray(`${s.messageCount} msgs`)}  ${tui.gray(s.updatedAt)}`
+            );
+            this.emitFeed(["", renderBox(`Sessions (${frame.sessions.length})`, rows), ""].join("\n"));
+          }
+          if (!this.dock) this.showFallbackPrompt();
+          return;
+        }
+
+        if (frame.type === "skills_result") {
+          setBusy(false);
+          if (frame.skills.length === 0) {
+            this.emitFeed(tui.gray("\nNo workspace skills found.\n"));
+          } else {
+            const rows = frame.skills.map((sk) => {
+              const badge = sk.approved ? tui.green("pinned") : tui.amber("unpinned");
+              return `${tui.white(sk.name.padEnd(18))} ${tui.gray("[")}${badge}${tui.gray("]")} ${tui.gray(sk.description)}`;
+            });
+            this.emitFeed(["", renderBox(`Skills (${frame.skills.length})`, rows), ""].join("\n"));
+          }
+          if (!this.dock) this.showFallbackPrompt();
+          return;
+        }
+
+        if (frame.type === "compact_result") {
+          setBusy(false);
+          const status = frame.compacted ? tui.green("compacted") : tui.gray("no-op");
+          const suffix = frame.summary ? ` — ${frame.summary}` : "";
+          this.emitFeed(
+            `\n${tui.hairline("│")} ${status} ${tui.white(frame.sessionId)} (${frame.messageCount} msgs)${tui.gray(suffix)}\n`
+          );
           if (!this.dock) this.showFallbackPrompt();
           return;
         }
@@ -399,6 +607,7 @@ export class CliChannel implements ChannelAdapter {
           this.waitingForTurn = false;
           this.pendingConfirmationId = null;
           this.turnHeaderPrinted = false;
+          this.resetStreamState();
           this.dock?.setConfirmationMode(false);
           setBusy(false);
           this.emitFeed(`\n${tui.red(`✗ [${frame.code}]`)} ${frame.message}\n`);
@@ -419,7 +628,7 @@ export class CliChannel implements ChannelAdapter {
           onHelp: () => this.printHelpCard(),
           onSettings: () => {
             this.emitFeed(
-              `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}\n`
+              `\n${tui.hairline("│")} ${tui.gray("session:")} ${tui.white(this.sessionId)}  ${tui.hairline("|")}  ${tui.gray("gateway:")} ${tui.white(this.options.wsUrl)}  ${tui.hairline("|")}  ${tui.gray("model:")} ${tui.white(this.options.model ?? "default")}  ${tui.hairline("|")}  ${tui.gray("quota:")} ${tui.white(this.currentQuotaLine())}\n`
             );
           },
           onInterrupt: () => {

@@ -13,6 +13,8 @@ export interface ConfirmationPrompt {
 export type ConfirmationEmitter = (prompt: ConfirmationPrompt) => void;
 
 interface PendingConfirmation {
+  sessionId: string;
+  toolName: string;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
 }
@@ -39,6 +41,14 @@ export class ConfirmationService {
     return this.pending.size;
   }
 
+  getSessionId(confirmationId: string): string | undefined {
+    return this.pending.get(confirmationId)?.sessionId;
+  }
+
+  getToolName(confirmationId: string): string | undefined {
+    return this.pending.get(confirmationId)?.toolName;
+  }
+
   request(sessionId: string, tool: Tool, args: unknown): Promise<boolean> {
     if (!this.emitter) {
       return Promise.resolve(false);
@@ -55,7 +65,7 @@ export class ConfirmationService {
         }
       }, this.timeoutMs);
 
-      this.pending.set(confirmationId, { resolve, timer });
+      this.pending.set(confirmationId, { sessionId, toolName: tool.name, resolve, timer });
 
       this.emitter!({
         confirmationId,
@@ -67,9 +77,12 @@ export class ConfirmationService {
     });
   }
 
-  resolve(confirmationId: string, approved: boolean): boolean {
+  resolve(confirmationId: string, approved: boolean, expectedSessionId?: string): boolean {
     const entry = this.pending.get(confirmationId);
     if (!entry) return false;
+    if (expectedSessionId !== undefined && entry.sessionId !== expectedSessionId) {
+      return false;
+    }
 
     clearTimeout(entry.timer);
     this.pending.delete(confirmationId);

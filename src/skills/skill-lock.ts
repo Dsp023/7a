@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import { AppError } from "../errors/app-error.js";
 import { atomicWrite } from "../workspace/memory-file.js";
 
 export type SkillsLockMap = Record<string, string>;
@@ -16,18 +17,42 @@ export class SkillLockService {
 
   async readLock(): Promise<SkillsLockMap> {
     try {
-      const raw = await fs.readFile(this.skillsLockPath, "utf-8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as SkillsLockMap;
-      }
+      return await this.readLockStrict();
+    } catch {
       return {};
+    }
+  }
+
+  private async readLockStrict(): Promise<SkillsLockMap> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.skillsLockPath, "utf-8");
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         return {};
       }
-      return {};
+      throw err;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new AppError(
+        "skills.lock is corrupt or unreadable; refusing to overwrite.",
+        500,
+        "INTERNAL_ERROR"
+      );
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AppError(
+        "skills.lock is corrupt or unreadable; refusing to overwrite.",
+        500,
+        "INTERNAL_ERROR"
+      );
+    }
+    return parsed as SkillsLockMap;
   }
 
   async verify(skillName: string, content: string): Promise<boolean> {
@@ -44,7 +69,7 @@ export class SkillLockService {
   }
 
   async approve(skillName: string, content: string): Promise<string> {
-    const lock = await this.readLock();
+    const lock = await this.readLockStrict();
     const hash = computeSha256(content);
     lock[skillName] = hash;
     await atomicWrite(this.skillsLockPath, JSON.stringify(lock, null, 2) + "\n");

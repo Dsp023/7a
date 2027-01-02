@@ -154,4 +154,33 @@ describe("SubAgentManager & sessions_spawn", () => {
     killSwitch.trigger("s_01");
     expect(killSwitch.isActive("s_01.sub_abc")).toBe(true);
   });
+
+  it("propagates parent taint into child sub-agent context and omits undefined error on success", async () => {
+    let observedParentTaint: boolean | undefined;
+    const manager = new SubAgentManager({
+      runChild: async (subId, _task, _allowed, _depth, options) => {
+        observedParentTaint = options?.parentTainted;
+        return {
+          success: true,
+          runId: "r_child_tainted",
+          message: `done:${subId}`,
+          iterations: 1,
+          untrustedContentSeen: Boolean(options?.parentTainted),
+        };
+      },
+      allToolNames: () => ["get_current_time"],
+      auditlog,
+      killSwitch,
+    });
+
+    const spawnTool = createSessionsSpawnTool(manager);
+    const res = (await spawnTool.execute(
+      { task: "Summarize tainted input" },
+      { sessionId: "s_tainted", runId: "r1", depth: 0, untrustedContentSeen: true }
+    )) as { success: boolean; untrustedContentSeen: boolean; error?: string };
+
+    expect(observedParentTaint).toBe(true);
+    expect(res.untrustedContentSeen).toBe(true);
+    expect("error" in res).toBe(false);
+  });
 });

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { AuditEntry } from "./audit-log.js";
-import { UsageEntry } from "./budget.js";
+import { ProviderDayUsage, UsageEntry, utcDay } from "./budget.js";
 import { renderBox, tui } from "../cli/tui.js";
 
 export interface ActivityStats {
@@ -11,8 +11,12 @@ export interface ActivityStats {
   skillsLoaded: number;
   compactions: number;
   subagentsSpawned: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedInputTokens: number;
   totalTokens: number;
-  estimatedCostInr: number;
+  totalRequests: number;
+  byProvider: Record<string, ProviderDayUsage>;
 }
 
 async function readJsonLines<T>(filePath: string): Promise<T[]> {
@@ -46,14 +50,16 @@ export class StatsService {
     private readonly usageLogPath: string
   ) {}
 
-  async compute(datePrefix = new Date().toISOString().slice(0, 10)): Promise<ActivityStats> {
+  async compute(datePrefix = utcDay()): Promise<ActivityStats> {
     const [audits, usages] = await Promise.all([
       readJsonLines<AuditEntry>(this.auditLogPath),
-      readJsonLines<UsageEntry>(this.usageLogPath),
+      readJsonLines<Partial<UsageEntry>>(this.usageLogPath),
     ]);
 
-    const matchesDate = (ts?: string): boolean =>
-      datePrefix === "all" || Boolean(ts?.startsWith(datePrefix));
+    const matchesDate = (ts?: string, day?: string): boolean =>
+      datePrefix === "all" ||
+      day === datePrefix ||
+      Boolean(ts?.startsWith(datePrefix));
 
     let agentTurns = 0;
     let toolCompleted = 0;
@@ -77,12 +83,41 @@ export class StatsService {
       }
     }
 
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCachedInputTokens = 0;
     let totalTokens = 0;
-    let estimatedCostInr = 0;
+    let totalRequests = 0;
+    const byProvider: Record<string, ProviderDayUsage> = {};
+
     for (const u of usages) {
-      if (!matchesDate(u.ts)) continue;
-      totalTokens += (u.inputTokens ?? 0) + (u.outputTokens ?? 0);
-      estimatedCostInr += u.costInr ?? 0;
+      if (!matchesDate(u.ts, u.day)) continue;
+      const input = u.inputTokens ?? 0;
+      const output = u.outputTokens ?? 0;
+      const cached = u.cachedInputTokens ?? 0;
+      const total = input + output;
+      const provider = u.provider ?? "unknown";
+
+      totalInputTokens += input;
+      totalOutputTokens += output;
+      totalCachedInputTokens += cached;
+      totalTokens += total;
+      totalRequests += 1;
+
+      const prev = byProvider[provider] ?? {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        totalTokens: 0,
+        requests: 0,
+      };
+      byProvider[provider] = {
+        inputTokens: prev.inputTokens + input,
+        outputTokens: prev.outputTokens + output,
+        cachedInputTokens: prev.cachedInputTokens + cached,
+        totalTokens: prev.totalTokens + total,
+        requests: prev.requests + 1,
+      };
     }
 
     return {
@@ -93,21 +128,30 @@ export class StatsService {
       skillsLoaded,
       compactions,
       subagentsSpawned,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCachedInputTokens,
       totalTokens,
-      estimatedCostInr: Number(estimatedCostInr.toFixed(4)),
+      totalRequests,
+      byProvider,
     };
   }
 
   formatReport(stats: ActivityStats): string {
     const totalTools = stats.toolCompleted + stats.toolFailed;
+    const providerLines = Object.entries(stats.byProvider).map(
+      ([provider, usage]) =>
+        `  ${provider}: ${tui.white(`${usage.totalTokens.toLocaleString()} tokens (${usage.requests} req)`)}`
+    );
     return renderBox(`7A Activity (${stats.dateLabel})`, [
       `Agent turns:       ${tui.white(String(stats.agentTurns))}`,
       `Tool calls:        ${tui.white(`${totalTools} (${stats.toolCompleted} ok, ${stats.toolFailed} failed)`)}`,
       `Skills loaded:     ${tui.white(String(stats.skillsLoaded))}`,
       `Compactions:       ${tui.white(String(stats.compactions))}`,
       `Sub-agents:        ${tui.white(String(stats.subagentsSpawned))}`,
-      `LLM tokens:        ${tui.white(stats.totalTokens.toLocaleString())}`,
-      `Estimated cost:    ${tui.green(`₹${stats.estimatedCostInr.toFixed(2)}`)}`,
+      `LLM requests:      ${tui.white(String(stats.totalRequests))}`,
+      `LLM tokens:        ${tui.white(`${stats.totalTokens.toLocaleString()} (in ${stats.totalInputTokens.toLocaleString()}, out ${stats.totalOutputTokens.toLocaleString()}, cached ${stats.totalCachedInputTokens.toLocaleString()})`)}`,
+      ...providerLines,
     ]);
   }
 }

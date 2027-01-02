@@ -1,33 +1,75 @@
 import crypto from "node:crypto";
 import { AppError } from "../../errors/app-error.js";
+import { createNoopLogger, Logger } from "../../observability/logger.js";
+import { ToolCall } from "../../workspace/transcript.js";
 import {
+  classifyHttpError,
+  classifyThrownError,
+  combineAbortSignals,
+  parseToolArgumentsJson,
+  readSseEvents,
+  stripSchemaMeta,
+} from "../http-helpers.js";
+import {
+  LLMError,
   LLMProvider,
   LLMRequest,
   LLMResponse,
+  LLMStreamChunk,
+  TokenUsage,
   ToolDefinition,
 } from "../llm.interface.js";
-import { ToolCall } from "../../workspace/transcript.js";
 
 export interface AnthropicAdapterOptions {
   apiKey: string;
-  model?: string;
-  baseUrl?: string;
-  maxTokens?: number;
-  timeoutMs?: number;
-  fetchFn?: typeof fetch;
+  model?: string | undefined;
+  baseUrl?: string | undefined;
+  maxTokens?: number | undefined;
+  timeoutMs?: number | undefined;
+  fetchFn?: typeof fetch | undefined;
+  logger?: Logger | undefined;
 }
 
-function stripSchemaMeta(schema: unknown): unknown {
-  if (Array.isArray(schema)) return schema.map(stripSchemaMeta);
-  if (schema && typeof schema === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(schema)) {
-      if (k === "$schema") continue;
-      out[k] = stripSchemaMeta(v);
-    }
-    return out;
-  }
-  return schema;
+interface AnthropicResponsePayload {
+  stop_reason?: string;
+  content?: Array<{
+    type?: string;
+    text?: string;
+    id?: string;
+    name?: string;
+    input?: unknown;
+  }>;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+  };
+}
+
+interface AnthropicStreamEvent {
+  type?: string;
+  index?: number;
+  message?: {
+    usage?: {
+      input_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
+  };
+  content_block?: {
+    type?: string;
+    id?: string;
+    name?: string;
+    input?: unknown;
+  };
+  delta?: {
+    type?: string;
+    text?: string;
+    partial_json?: string;
+    stop_reason?: string;
+  };
+  usage?: {
+    output_tokens?: number;
+  };
 }
 
 /**
@@ -41,6 +83,7 @@ export class AnthropicAdapter implements LLMProvider {
   private readonly maxTokens: number;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly logger: Logger;
 
   constructor(private readonly options: AnthropicAdapterOptions) {
     if (!options.apiKey.trim()) {
@@ -51,9 +94,10 @@ export class AnthropicAdapter implements LLMProvider {
     this.maxTokens = options.maxTokens ?? 4096;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.logger = options.logger ?? createNoopLogger();
   }
 
-  private buildPayload(request: LLMRequest): Record<string, unknown> {
+  private buildPayload(request: LLMRequest, stream: boolean): Record<string, unknown> {
     const systemTexts: string[] = [];
     const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = [];
 
@@ -109,67 +153,141 @@ export class AnthropicAdapter implements LLMProvider {
       }
     }
 
+    const model = request.model ?? this.model;
     const payload: Record<string, unknown> = {
-      model: request.model ?? this.model,
-      max_tokens: this.maxTokens,
+      model,
+      max_tokens: request.maxOutputTokens ?? this.maxTokens,
       messages,
     };
 
-    if (systemTexts.length > 0) {
-      payload.system = systemTexts.join("\n\n");
+    if (request.temperature !== undefined) {
+      payload.temperature = request.temperature;
+    }
+    if (stream) {
+      payload.stream = true;
+    }
+
+    if (request.staticSystemPrefix !== undefined && request.staticSystemPrefix.length > 0) {
+      const systemBlocks: Array<Record<string, unknown>> = [
+        {
+          type: "text",
+          text: request.staticSystemPrefix,
+          cache_control: { type: "ephemeral" },
+        },
+      ];
+      const combinedSystem = systemTexts.join("\n\n");
+      const remainder = combinedSystem.startsWith(request.staticSystemPrefix)
+        ? combinedSystem.slice(request.staticSystemPrefix.length).trim()
+        : combinedSystem.trim();
+      if (remainder) {
+        systemBlocks.push({ type: "text", text: remainder });
+      }
+      payload.system = systemBlocks;
+    } else if (systemTexts.length > 0) {
+      payload.system = [
+        {
+          type: "text",
+          text: systemTexts.join("\n\n"),
+          cache_control: { type: "ephemeral" },
+        },
+      ];
     }
 
     if (request.tools && request.tools.length > 0) {
-      payload.tools = request.tools.map((t: ToolDefinition) => ({
+      payload.tools = request.tools.map((t: ToolDefinition, idx: number) => ({
         name: t.name,
         description: t.description,
         input_schema: stripSchemaMeta(t.parameters),
+        ...(idx === request.tools!.length - 1
+          ? { cache_control: { type: "ephemeral" } }
+          : {}),
       }));
     }
 
     return payload;
   }
 
-  async generateResponse(request: LLMRequest): Promise<LLMResponse> {
-    const res = await this.fetchFn(`${this.baseUrl}/v1/messages`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": this.options.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(this.buildPayload(request)),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+  private async sendRequest(request: LLMRequest, stream: boolean): Promise<Response> {
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": this.options.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(this.buildPayload(request, stream)),
+        signal: combineAbortSignals(request.signal, this.timeoutMs),
+      });
+    } catch (err: unknown) {
+      throw classifyThrownError(this.name, err, request.signal);
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
-      console.error(`[anthropic] HTTP ${res.status}:`, errBody.slice(0, 400));
-      throw new AppError(
-        `Anthropic API request failed with status ${res.status}`,
-        res.status >= 500 ? 502 : 400,
-        "INTERNAL_ERROR"
+      const classified = classifyHttpError(
+        this.name,
+        res.status,
+        errBody,
+        res.headers.get("retry-after")
       );
+      this.logger.error("Anthropic API request failed", {
+        status: res.status,
+        kind: classified.kind,
+      });
+      throw classified;
     }
 
-    const data = (await res.json()) as {
-      content?: Array<{
-        type?: string;
-        text?: string;
-        id?: string;
-        name?: string;
-        input?: unknown;
-      }>;
-      usage?: {
-        input_tokens?: number;
-        output_tokens?: number;
-      };
+    return res;
+  }
+
+  private buildFinalResponse(
+    model: string,
+    startedAt: number,
+    textChunks: string[],
+    calls: ToolCall[],
+    inputTokens: number,
+    outputTokens: number,
+    cachedInputTokens: number | undefined,
+    finishReason: string | undefined
+  ): LLMResponse {
+    const usage: TokenUsage = {
+      inputTokens,
+      outputTokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    };
+    const meta = {
+      provider: this.name,
+      model,
+      latencyMs: Date.now() - startedAt,
+      ...(finishReason !== undefined ? { finishReason } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
 
-    const usage = {
-      inputTokens: data.usage?.input_tokens ?? 0,
-      outputTokens: data.usage?.output_tokens ?? 0,
+    if (calls.length > 0) {
+      return {
+        type: "tool_calls",
+        content: textChunks.join(""),
+        calls,
+        usage,
+        ...meta,
+      };
+    }
+
+    return {
+      type: "final",
+      content: textChunks.join(""),
+      usage,
+      ...meta,
     };
+  }
+
+  async generateResponse(request: LLMRequest): Promise<LLMResponse> {
+    const startedAt = Date.now();
+    const model = request.model ?? this.model;
+    const res = await this.sendRequest(request, false);
+    const data = (await res.json()) as AnthropicResponsePayload;
 
     const calls: ToolCall[] = [];
     const textChunks: string[] = [];
@@ -186,19 +304,128 @@ export class AnthropicAdapter implements LLMProvider {
       }
     }
 
-    if (calls.length > 0) {
-      return {
-        type: "tool_calls",
-        content: textChunks.join(""),
-        calls,
-        usage,
-      };
+    return this.buildFinalResponse(
+      model,
+      startedAt,
+      textChunks,
+      calls,
+      data.usage?.input_tokens ?? 0,
+      data.usage?.output_tokens ?? 0,
+      data.usage?.cache_read_input_tokens,
+      data.stop_reason
+    );
+  }
+
+  async *generateStream(request: LLMRequest): AsyncIterable<LLMStreamChunk> {
+    const startedAt = Date.now();
+    const model = request.model ?? this.model;
+    const res = await this.sendRequest(request, true);
+
+    if (!res.body) {
+      throw new LLMError("Anthropic API stream returned an empty body", {
+        kind: "transient",
+        provider: this.name,
+        status: 502,
+      });
     }
 
-    return {
-      type: "final",
-      content: textChunks.join(""),
-      usage,
+    const textChunks: string[] = [];
+    const toolBlocks = new Map<
+      number,
+      { id: string; name: string; input: unknown; jsonParts: string[] }
+    >();
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedInputTokens: number | undefined;
+    let finishReason: string | undefined;
+
+    try {
+      for await (const sse of readSseEvents(res.body, request.signal)) {
+        let ev: AnthropicStreamEvent;
+        try {
+          ev = JSON.parse(sse.data) as AnthropicStreamEvent;
+        } catch {
+          throw new LLMError("Anthropic API stream returned malformed JSON", {
+            kind: "transient",
+            provider: this.name,
+            status: 502,
+          });
+        }
+
+        const eventType = sse.event ?? ev.type;
+        if (eventType === "message_start" && ev.message?.usage) {
+          if (ev.message.usage.input_tokens !== undefined) {
+            inputTokens = ev.message.usage.input_tokens;
+          }
+          if (ev.message.usage.cache_read_input_tokens !== undefined) {
+            cachedInputTokens = ev.message.usage.cache_read_input_tokens;
+          }
+        } else if (
+          eventType === "content_block_start" &&
+          ev.content_block?.type === "tool_use" &&
+          ev.content_block.name &&
+          ev.index !== undefined
+        ) {
+          toolBlocks.set(ev.index, {
+            id: ev.content_block.id ?? `call_${crypto.randomUUID().slice(0, 8)}`,
+            name: ev.content_block.name,
+            input: ev.content_block.input ?? {},
+            jsonParts: [],
+          });
+        } else if (eventType === "content_block_delta" && ev.delta) {
+          if (ev.delta.type === "text_delta" && ev.delta.text) {
+            textChunks.push(ev.delta.text);
+            yield { type: "delta", text: ev.delta.text };
+          } else if (
+            ev.delta.type === "input_json_delta" &&
+            ev.delta.partial_json !== undefined &&
+            ev.index !== undefined
+          ) {
+            const block = toolBlocks.get(ev.index);
+            if (block) {
+              block.jsonParts.push(ev.delta.partial_json);
+            }
+          }
+        } else if (eventType === "message_delta") {
+          if (ev.delta?.stop_reason !== undefined) {
+            finishReason = ev.delta.stop_reason;
+          }
+          if (ev.usage?.output_tokens !== undefined) {
+            outputTokens = ev.usage.output_tokens;
+          }
+        }
+      }
+    } catch (err: unknown) {
+      throw classifyThrownError(this.name, err, request.signal);
+    }
+
+    const calls: ToolCall[] = Array.from(toolBlocks.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, block]) => {
+        const rawJson = block.jsonParts.join("");
+        const parsedArgs =
+          rawJson.length > 0
+            ? parseToolArgumentsJson(this.name, block.name, rawJson)
+            : (block.input ?? {});
+        return {
+          id: block.id,
+          name: block.name,
+          arguments: parsedArgs,
+        };
+      });
+
+    yield {
+      type: "done",
+      response: this.buildFinalResponse(
+        model,
+        startedAt,
+        textChunks,
+        calls,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        finishReason
+      ),
     };
   }
 }

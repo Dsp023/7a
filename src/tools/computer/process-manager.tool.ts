@@ -1,9 +1,18 @@
 import { ChildProcess, execFile, spawn } from "node:child_process";
 import { z } from "zod";
+import { AppError } from "../../errors/app-error.js";
+import { redactSecrets } from "../../security/redact.js";
 import { Tool } from "../tool.interface.js";
 import { normalizeAllowedRoots, resolvePermittedPath } from "../filesystem/path-guard.js";
+import { buildSafeSubprocessEnv } from "./shell.tool.js";
 
 const MAX_LOG_LINES = 200;
+const DEFAULT_MAX_PROCESSES = 10;
+
+export interface BackgroundProcessManagerOptions {
+  maxProcesses?: number | undefined;
+  envAllowlist?: string[] | undefined;
+}
 
 export interface ManagedProcessInfo {
   id: string;
@@ -24,9 +33,30 @@ interface InternalProcessEntry {
 
 export class BackgroundProcessManager {
   private readonly processes = new Map<string, InternalProcessEntry>();
+  private readonly maxProcesses: number;
+  private readonly envAllowlist: string[];
   private nextId = 1;
 
+  constructor(options: BackgroundProcessManagerOptions = {}) {
+    this.maxProcesses = options.maxProcesses ?? DEFAULT_MAX_PROCESSES;
+    this.envAllowlist = options.envAllowlist ?? [];
+  }
+
   start(command: string, cwd: string): ManagedProcessInfo {
+    let runningCount = 0;
+    for (const entry of this.processes.values()) {
+      if (entry.info.status === "running") {
+        runningCount += 1;
+      }
+    }
+    if (runningCount >= this.maxProcesses) {
+      throw new AppError(
+        `Maximum background processes (${this.maxProcesses}) reached.`,
+        429,
+        "QUEUE_FULL"
+      );
+    }
+
     const id = `proc_${this.nextId++}`;
     const shellBin = process.platform === "win32" ? "powershell.exe" : "/bin/sh";
     const shellArgs =
@@ -38,6 +68,8 @@ export class BackgroundProcessManager {
       cwd,
       shell: false,
       windowsHide: true,
+      detached: process.platform !== "win32",
+      env: buildSafeSubprocessEnv(this.envAllowlist),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -60,7 +92,7 @@ export class BackgroundProcessManager {
       const raw = chunk.toString("utf-8").split(/\r?\n/);
       for (const line of raw) {
         if (!line) continue;
-        entry.logs.push(`${prefix}${line}`);
+        entry.logs.push(String(redactSecrets(`${prefix}${line}`)));
         if (entry.logs.length > MAX_LOG_LINES) {
           entry.logs.shift();
         }
@@ -75,7 +107,7 @@ export class BackgroundProcessManager {
       entry.info.exitCode = code;
     });
     child.once("error", (err) => {
-      entry.logs.push(`[spawn error] ${err.message}`);
+      entry.logs.push(String(redactSecrets(`[spawn error] ${err.message}`)));
       entry.info.logCount = entry.logs.length;
       entry.info.status = "exited";
       entry.info.exitCode = 1;
@@ -122,6 +154,12 @@ export class BackgroundProcessManager {
               () => resolve()
             );
           });
+        } else if (entry.info.pid) {
+          try {
+            process.kill(-entry.info.pid, "SIGTERM");
+          } catch {
+            entry.child.kill("SIGTERM");
+          }
         } else {
           entry.child.kill("SIGTERM");
         }

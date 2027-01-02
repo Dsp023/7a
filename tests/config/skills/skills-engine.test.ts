@@ -138,4 +138,14 @@ describe("Declarative Skills Engine (SKILL.md + skills.lock)", () => {
     const history = await transcript.read("s_skill");
     expect(history[4]?.content).toContain("Unknown or disallowed tool: get_current_time");
   });
+
+  it("fails closed on corrupt skills.lock without wiping hashes on approve", async () => {
+    await fs.writeFile(paths.skillsLockPath, "{not valid json", "utf-8");
+
+    expect(await lockService.verify("summarize-folder", sampleSkill)).toBe(false);
+    await expect(lockService.approve("summarize-folder", sampleSkill)).rejects.toBeInstanceOf(
+      AppError
+    );
+    expect(await fs.readFile(paths.skillsLockPath, "utf-8")).toBe("{not valid json");
+  });
 });

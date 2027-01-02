@@ -104,4 +104,54 @@ describe('TranscriptService', () => {
     expect(messages[0]?.content).toBe('First valid message');
     expect(messages[1]?.content).toBe('Second valid message');
   });
+
+  it('assigns monotonic seq numbers and reads active window from latest compaction_checkpoint', async () => {
+    const sessionId = 'session-checkpoint';
+
+    await service.append(sessionId, {
+      sessionId,
+      role: 'user',
+      content: 'Old message 1',
+    });
+    await service.append(sessionId, {
+      sessionId,
+      role: 'assistant',
+      content: 'Old reply 1',
+    });
+    await service.appendCheckpoint(sessionId, {
+      summary: 'User asked about old topic.',
+      coversUpToSeq: 2,
+      trust: 'trusted',
+    });
+    await service.append(sessionId, {
+      sessionId,
+      role: 'user',
+      content: 'Recent message 3',
+    });
+
+    const all = await service.read(sessionId);
+    expect(all.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+    expect(all[2]?.recordType).toBe('compaction_checkpoint');
+    expect(all[2]?.coversUpToSeq).toBe(2);
+
+    const active = await service.readActiveWindow(sessionId);
+    expect(active).toHaveLength(2);
+    expect(active[0]?.recordType).toBe('compaction_checkpoint');
+    expect(active[0]?.content).toContain('User asked about old topic.');
+    expect(active[1]?.content).toBe('Recent message 3');
+  });
+
+  it('handles legacy JSONL entries without seq in readActiveWindow', async () => {
+    const sessionId = 'session-legacy';
+    const filePath = path.join(tempDir, `${sessionId}.jsonl`);
+    await fs.writeFile(
+      filePath,
+      JSON.stringify({ v: 1, sessionId, role: 'user', content: 'Legacy msg' }) + '\n',
+      'utf-8'
+    );
+
+    const active = await service.readActiveWindow(sessionId);
+    expect(active).toHaveLength(1);
+    expect(active[0]?.content).toBe('Legacy msg');
+  });
 });

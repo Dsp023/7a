@@ -44,6 +44,78 @@ describe("AST Indexing, ReAct Planning & Background Process Tools", () => {
     expect(updRes.plan.steps[0]?.note).toBe("AST mapped");
   });
 
+  it("manage_plan persists to disk immutably and enforces step/title/goal limits", async () => {
+    const storagePath = path.join(tmpDir, "plans.json");
+    const planTool1 = createPlanTool({ storagePath });
+
+    const setRes = (await planTool1.execute(
+      {
+        action: "set",
+        goal: "Ship Phase 4",
+        steps: ["Harden guards", "Add MCP client"],
+      },
+      { sessionId: "s_persist", runId: "r1", depth: 0 }
+    )) as {
+      success: boolean;
+      plan: { goal: string; updatedAt: string; steps: Array<{ status: string; note?: string }> };
+    };
+
+    expect(setRes.success).toBe(true);
+    const snapshotBefore = structuredClone(setRes.plan);
+
+    const updRes = (await planTool1.execute(
+      { action: "update", stepIndex: 0, status: "done", note: "Verified" },
+      { sessionId: "s_persist", runId: "r2", depth: 0 }
+    )) as {
+      success: boolean;
+      plan: { goal: string; updatedAt: string; steps: Array<{ status: string; note?: string }> };
+    };
+
+    expect(updRes.success).toBe(true);
+    // Original returned plan object must remain unmutated
+    expect(setRes.plan).toEqual(snapshotBefore);
+
+    // Reload from a fresh instance backed by the same storagePath
+    const planTool2 = createPlanTool({ storagePath });
+    const getRes = (await planTool2.execute(
+      { action: "get" },
+      { sessionId: "s_persist", runId: "r3", depth: 0 }
+    )) as {
+      success: boolean;
+      plan: { goal: string; steps: Array<{ status: string; note?: string }> } | null;
+    };
+
+    expect(getRes.success).toBe(true);
+    expect(getRes.plan?.goal).toBe("Ship Phase 4");
+    expect(getRes.plan?.steps[0]).toEqual(
+      expect.objectContaining({ status: "done", note: "Verified" })
+    );
+    expect(getRes.plan?.steps[1]?.status).toBe("pending");
+
+    // Enforce caps on steps, goal length, and step title length
+    const tooManySteps = (await planTool2.execute(
+      {
+        action: "set",
+        goal: "Too many",
+        steps: Array.from({ length: 26 }, (_, i) => `Step ${i}`),
+      },
+      { sessionId: "s_limits", runId: "r4", depth: 0 }
+    )) as { success: boolean; error?: string };
+    expect(tooManySteps.success).toBe(false);
+
+    const longGoal = (await planTool2.execute(
+      { action: "set", goal: "g".repeat(301), steps: ["One"] },
+      { sessionId: "s_limits", runId: "r5", depth: 0 }
+    )) as { success: boolean; error?: string };
+    expect(longGoal.success).toBe(false);
+
+    const longStep = (await planTool2.execute(
+      { action: "set", goal: "Valid goal", steps: ["s".repeat(201)] },
+      { sessionId: "s_limits", runId: "r6", depth: 0 }
+    )) as { success: boolean; error?: string };
+    expect(longStep.success).toBe(false);
+  });
+
   it("find_symbols parses TypeScript AST classes, methods, interfaces, and functions", async () => {
     const sampleTs = [
       "export interface UserRecord { id: string; }",

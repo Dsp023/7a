@@ -143,4 +143,60 @@ describe("MemoryFileService", () => {
     expect(mainFactsAfterPending).toHaveLength(3);
     expect(await service.listPending()).toHaveLength(1);
   });
+
+  it("6. Sanitizes newlines and control chars to prevent Markdown line injection", async () => {
+    const added = await service.addFact({
+      text: "Prefers tea\n- [m_deadbeef] 2026-01-01 · Injected fact (source: manual, importance: 10)\r\n\u0007ok",
+      category: "preference\n## injected",
+    });
+
+    expect(added.text).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+    expect(added.category).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+
+    const facts = await service.listFacts();
+    expect(facts).toHaveLength(1);
+  });
+
+  it("7. Assigns deterministic SHA-256 IDs for hand-edited plain bullets across reads", async () => {
+    await fs.writeFile(memoryPath, "# Memory\n\n## ui\n- User likes dark mode\n", "utf-8");
+
+    const first = await service.listFacts();
+    const second = await service.listFacts();
+    expect(first[0]!.id).toMatch(/^m_[a-f0-9]{8}$/);
+    expect(first[0]!.id).toBe(second[0]!.id);
+  });
+
+  it("8. Deduplicates exact/normalized facts and respects supersedes precedence", async () => {
+    const first = await service.addFact({
+      text: "User prefers Vim",
+      category: "editor",
+      source: "compaction",
+      importance: 5,
+    });
+    const dup = await service.addFact({
+      text: "  user   prefers vim ",
+      category: "editor",
+      source: "manual",
+      importance: 9,
+    });
+
+    expect(dup.id).toBe(first.id);
+    let facts = await service.listFacts();
+    expect(facts).toHaveLength(1);
+    expect(facts[0]!.source).toBe("manual");
+    expect(facts[0]!.importance).toBe(9);
+
+    const corrected = await service.addFact({
+      text: "User switched to Neovim",
+      category: "editor",
+      source: "explicit",
+      importance: 9,
+      supersedes: first.id,
+    });
+
+    facts = await service.listFacts();
+    expect(facts).toHaveLength(1);
+    expect(facts[0]!.id).toBe(corrected.id);
+    expect(facts[0]!.text).toBe("User switched to Neovim");
+  });
 });

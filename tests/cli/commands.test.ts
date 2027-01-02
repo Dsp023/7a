@@ -126,7 +126,10 @@ describe("7A Terminal CLI Commands (7a launch suite)", () => {
 
     expect(migrated.agent.model.primary).toBe("gemini/gemini-2.5-flash");
     expect(migrated.gateway.port).toBe(7272);
-    expect(migrated.budget.monthlyBudgetInr).toBe(200);
+    expect("budget" in migrated).toBe(false);
+    expect(migrated.quota.dailyMaxTokens).toBeGreaterThan(0);
+    expect(migrated.quota.perTurnMaxTokens).toBeGreaterThan(0);
+    expect(migrated.quota.perTurnMaxSteps).toBeGreaterThan(0);
     expect(await ctx.credentials.getApiKey("gemini")).toBe("AIzaMigratedKey1234");
   });
 
@@ -135,5 +138,33 @@ describe("7A Terminal CLI Commands (7a launch suite)", () => {
     expect(suggestCommand("staus")).toBe("status");
     expect(suggestCommand("telegran")).toBe("telegram");
     expect(suggestCommand("zzzzzzzzz")).toBeNull();
+  });
+
+  it("supports memory pending, approve, and reject subcommands", async () => {
+    const mem = new MemoryFileService(ctx.paths, new LaneQueue());
+    const [pendingA, pendingB] = await mem.appendPending([
+      { text: "User works in UTC+05:30 timezone", category: "profile", importance: 7 },
+      { text: "Temporary noise fact", category: "general", importance: 2 },
+    ]);
+
+    const pendingOut = await runMemoryCliCommand(ctx, ["pending"]);
+    expect(pendingOut).toContain(pendingA!.id);
+    expect(pendingOut).toContain("User works in UTC+05:30 timezone");
+    expect(pendingOut).toContain(pendingB!.id);
+
+    const approveOut = await runMemoryCliCommand(ctx, ["approve", pendingA!.id]);
+    expect(approveOut).toContain(pendingA!.id);
+
+    // Approved fact is now searchable in SQLite and listed in MEMORY.md
+    expect(await runMemoryCliCommand(ctx, ["search", "timezone"])).toContain(
+      "User works in UTC+05:30 timezone"
+    );
+
+    const rejectOut = await runMemoryCliCommand(ctx, ["reject", pendingB!.id]);
+    expect(rejectOut).toContain(pendingB!.id);
+
+    const afterOut = await runMemoryCliCommand(ctx, ["pending"]);
+    expect(afterOut).not.toContain(pendingA!.id);
+    expect(afterOut).not.toContain(pendingB!.id);
   });
 });

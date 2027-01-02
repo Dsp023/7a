@@ -1,8 +1,11 @@
 import { LLMProvider } from "../llm/llm.interface.js";
+import { createNoopLogger, Logger } from "../observability/logger.js";
+import { KillSwitch } from "../security/kill-switch.js";
 import { redactSecrets } from "../security/redact.js";
 import { AuditLogService } from "../workspace/audit-log.js";
-import { AddFactInput, MemoryFileService } from "../workspace/memory-file.js";
-import { SqliteIndexService } from "../workspace/sqlite-index.js";
+import { QuotaGuard } from "../workspace/budget.js";
+import { AddFactInput } from "../workspace/memory-file.js";
+import type { MemoryIndex, MemoryStore } from "../workspace/memory-store.interface.js";
 import { TranscriptMessage, TranscriptService } from "../workspace/transcript.js";
 
 export function estimateTokens(messages: TranscriptMessage[]): number {
@@ -62,11 +65,21 @@ export function selectOldestTurnAlignedSegment(
 
 export interface CompactionDependencies {
   llm: LLMProvider;
-  memoryFile: MemoryFileService;
-  sqliteIndex?: SqliteIndexService;
+  memoryFile: MemoryStore;
+  sqliteIndex?: MemoryIndex | undefined;
   transcript: TranscriptService;
   auditlog: AuditLogService;
-  contextLimitTokens?: number;
+  quota?: QuotaGuard | undefined;
+  killSwitch?: KillSwitch | undefined;
+  logger?: Logger | undefined;
+  modelName?: string | undefined;
+  contextLimitTokens?: number | undefined;
+}
+
+export interface MaybeFlushOptions {
+  runId?: string | undefined;
+  signal?: AbortSignal | undefined;
+  force?: boolean | undefined;
 }
 
 interface ParsedCompactionOutput {
@@ -111,16 +124,23 @@ function parseCompactionResponse(rawContent: string): ParsedCompactionOutput {
  */
 export class CompactionService {
   private readonly contextLimitTokens: number;
+  private readonly logger: Logger;
 
   constructor(private readonly deps: CompactionDependencies) {
     this.contextLimitTokens = deps.contextLimitTokens ?? 8_000;
+    this.logger = deps.logger ?? createNoopLogger();
   }
 
   async maybeFlush(
     sessionId: string,
-    messages: TranscriptMessage[]
+    messages: TranscriptMessage[],
+    options?: MaybeFlushOptions
   ): Promise<TranscriptMessage[]> {
-    if (estimateTokens(messages) < this.contextLimitTokens * 0.7) {
+    if (options?.signal?.aborted || this.deps.killSwitch?.isActive(sessionId)) {
+      return messages;
+    }
+
+    if (!options?.force && estimateTokens(messages) < this.contextLimitTokens * 0.7) {
       return messages;
     }
 
@@ -138,62 +158,92 @@ export class CompactionService {
       summary: `Compacted ${segment.length} earlier messages.`,
     };
 
-    try {
-      const res = await this.deps.llm.generateResponse({
-        messages: [
-          {
-            sessionId,
-            role: "system",
-            trust: "trusted",
-            content:
-              'Extract durable user facts and summarize the segment. Reply strictly as JSON: {"facts":[{"text":"...","category":"general","importance":6}],"summary":"..."}',
-          },
-          {
-            sessionId,
-            role: "user",
-            trust: tainted ? "untrusted" : "trusted",
-            content: JSON.stringify(safeSegment),
-          },
-        ],
-      });
+    const quotaBlocked = Boolean(this.deps.quota?.isDailyExceeded());
+    if (!quotaBlocked) {
+      try {
+        const res = await this.deps.llm.generateResponse({
+          messages: [
+            {
+              sessionId,
+              role: "system",
+              trust: "trusted",
+              content:
+                'Extract durable user facts and summarize the segment. Reply strictly as JSON: {"facts":[{"text":"...","category":"general","importance":6}],"summary":"..."}',
+            },
+            {
+              sessionId,
+              role: "user",
+              trust: tainted ? "untrusted" : "trusted",
+              content: JSON.stringify(safeSegment),
+            },
+          ],
+        });
 
-      if (res.content) {
-        output = parseCompactionResponse(res.content);
-      }
+        await this.deps.quota?.record({
+          sessionId,
+          runId: options?.runId ?? "compaction",
+          provider: this.deps.llm.name,
+          model: this.deps.modelName ?? this.deps.llm.name,
+          usage: res.usage,
+        });
 
-      if (output.facts.length > 0) {
-        if (tainted) {
-          await this.deps.memoryFile.appendPending(output.facts);
-        } else {
-          for (const fact of output.facts) {
-            const saved = await this.deps.memoryFile.addFact(fact);
-            this.deps.sqliteIndex?.upsertFact(saved, "MEMORY.md");
+        if (res.content) {
+          output = parseCompactionResponse(res.content);
+        }
+
+        if (output.facts.length > 0) {
+          if (tainted) {
+            await this.deps.memoryFile.appendPending(output.facts);
+          } else {
+            for (const fact of output.facts) {
+              const saved = await this.deps.memoryFile.addFact(fact);
+              this.deps.sqliteIndex?.upsertFact(saved, "MEMORY.md");
+            }
           }
         }
+      } catch (err: unknown) {
+        const errorText = err instanceof Error ? err.message : String(err);
+        this.logger.warn("Compaction extraction failed; falling back to summary checkpoint", {
+          sessionId,
+          error: errorText,
+        });
+        await this.deps.auditlog.append({
+          event: "compaction_failed",
+          sessionId,
+          ...(options?.runId !== undefined ? { runId: options.runId } : {}),
+          error: errorText,
+        });
       }
-    } catch {
-      // Fall back to safe truncation summary even if extraction fails
+    }
+
+    let coversUpToSeq = segment.length;
+    let foundSeq = false;
+    for (const msg of segment) {
+      if (typeof msg.seq === "number") {
+        coversUpToSeq = foundSeq ? Math.max(coversUpToSeq, msg.seq) : msg.seq;
+        foundSeq = true;
+      }
     }
 
     await this.deps.auditlog.append({
       event: "compaction_flushed",
       sessionId,
+      ...(options?.runId !== undefined ? { runId: options.runId } : {}),
       metadata: {
         compactedMessages: segment.length,
         extractedFacts: output.facts.length,
         quarantined: tainted,
+        coversUpToSeq,
       },
     });
 
-    const summaryMsg: TranscriptMessage = {
-      sessionId,
-      role: "system",
+    const checkpointMsg = await this.deps.transcript.appendCheckpoint(sessionId, {
+      summary: output.summary,
+      coversUpToSeq,
       trust: tainted ? "untrusted" : "trusted",
-      content: `[Prior context summary]: ${output.summary}`,
-    };
+      ...(options?.runId !== undefined ? { runId: options.runId } : {}),
+    });
 
-    await this.deps.transcript.append(sessionId, summaryMsg);
-
-    return [summaryMsg, ...messages.slice(segment.length)];
+    return [checkpointMsg, ...messages.slice(segment.length)];
   }
 }

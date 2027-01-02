@@ -6,6 +6,15 @@ describe("redactSecrets", () => {
     const input = {
       apiKey: "123",
       Authorization: "SecretHeader",
+      anthropic_api_key: "sk-ant-123",
+      gemini_api_key: "AIza-123",
+      private_key: "pem-data",
+      client_secret: "oauth-secret",
+      "x-api-key": "header-secret",
+      bot_token: "bot-secret",
+      auth_token: "auth-secret",
+      refresh_token: "refresh-secret",
+      dsn: "https://user:pass@sentry.io/123",
       user: {
         password: "abc",
         name: "Nakka",
@@ -15,6 +24,15 @@ describe("redactSecrets", () => {
     expect(result).toEqual({
       apiKey: "[REDACTED]",
       Authorization: "[REDACTED]",
+      anthropic_api_key: "[REDACTED]",
+      gemini_api_key: "[REDACTED]",
+      private_key: "[REDACTED]",
+      client_secret: "[REDACTED]",
+      "x-api-key": "[REDACTED]",
+      bot_token: "[REDACTED]",
+      auth_token: "[REDACTED]",
+      refresh_token: "[REDACTED]",
+      dsn: "[REDACTED]",
       user: {
         password: "[REDACTED]",
         name: "Nakka",
@@ -25,8 +43,20 @@ describe("redactSecrets", () => {
   it("masks inline secret tokens inside strings", () => {
     const rawLog = "failed with key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz";
     const bearerLog = "Header: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123";
+    const awsLog = "aws key AKIAIOSFODNN7EXAMPLE leaked";
+    const slackLog = "slack xoxb-1234567890-abcdefghi";
+    const oauthLog = "google ya29.a0AfH6SMB_example_token_value";
+    const urlCredLog = "postgres://admin:supersecret@db.internal:5432/app";
+    const pemLog =
+      "cert -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- end";
+
     expect(redactSecrets(rawLog)).toBe("failed with key [REDACTED]");
     expect(redactSecrets(bearerLog)).toBe("Header: Bearer [REDACTED]");
+    expect(redactSecrets(awsLog)).toBe("aws key [REDACTED] leaked");
+    expect(redactSecrets(slackLog)).toBe("slack [REDACTED]");
+    expect(redactSecrets(oauthLog)).toBe("google [REDACTED]");
+    expect(redactSecrets(urlCredLog)).toBe("postgres://admin:[REDACTED]@db.internal:5432/app");
+    expect(redactSecrets(pemLog)).toBe("cert [REDACTED] end");
   });
 
   it("does not mutate the original input object", () => {

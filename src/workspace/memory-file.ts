@@ -5,6 +5,7 @@ import path from "node:path";
 import { LaneQueue } from "../queue/lane-queue.js";
 import { redactSecrets } from "../security/redact.js";
 import { WorkspacePaths } from "../bootstrap.js";
+import type { MemoryStore } from "./memory-store.interface.js";
 
 export type MemorySource = "explicit" | "compaction" | "manual";
 
@@ -22,6 +23,7 @@ export interface AddFactInput {
   category?: string;
   source?: MemorySource;
   importance?: number;
+  supersedes?: string;
 }
 
 const MEMORY_HEADER =
@@ -29,18 +31,46 @@ const MEMORY_HEADER =
 const PENDING_HEADER =
   "# Pending Memory\n<!-- Quarantined candidate facts waiting for user approval. -->\n";
 
-// 1. Atomic write: temp file -> write -> fsync -> close -> rename
+const SOURCE_PRECEDENCE: Record<MemorySource, number> = {
+  compaction: 1,
+  explicit: 2,
+  manual: 3,
+};
+
+function sanitizeSingleLine(raw: string, fallback = ""): string {
+  const cleaned = raw.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || fallback;
+}
+
+function normalizeFactText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function deterministicBulletId(category: string, text: string): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${category}\0${normalizeFactText(text)}`)
+    .digest("hex");
+  return `m_${digest.slice(0, 8)}`;
+}
+
+// Atomic write: temp file -> write -> fsync -> close -> rename (unlink temp on error)
 export async function atomicWrite(filePath: string, data: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const fh = await fs.open(tmp, "w", 0o600);
   try {
-    await fh.writeFile(data, "utf-8");
-    await fh.sync();
-  } finally {
-    await fh.close();
+    const fh = await fs.open(tmp, "w", 0o600);
+    try {
+      await fh.writeFile(data, "utf-8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await fs.rename(tmp, filePath);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => undefined);
+    throw err;
   }
-  await fs.rename(tmp, filePath);
 }
 
 // Regex matching: - [m_abc123] 2026-12-02 · Fact text. (source: explicit, importance: 8)
@@ -57,7 +87,7 @@ export function parseMemoryMarkdown(markdown: string): MemoryFact[] {
     if (!line || line.startsWith("# ") || line.startsWith("<!--")) continue;
 
     if (line.startsWith("## ")) {
-      currentCategory = line.slice(3).trim().toLowerCase() || "general";
+      currentCategory = sanitizeSingleLine(line.slice(3), "general").toLowerCase();
       continue;
     }
 
@@ -68,16 +98,16 @@ export function parseMemoryMarkdown(markdown: string): MemoryFact[] {
           id: match[1]!,
           category: currentCategory,
           date: match[2]!,
-          text: match[3]!.trim(),
+          text: sanitizeSingleLine(match[3]!),
           source: match[4] as MemorySource,
           importance: Number(match[5]),
         });
       } else {
-        // Tolerate hand-edited plain bullet lines!
-        const plainText = line.slice(2).trim();
+        // Tolerate hand-edited plain bullet lines with deterministic SHA-256 IDs
+        const plainText = sanitizeSingleLine(line.slice(2));
         if (plainText) {
           facts.push({
-            id: `m_${crypto.randomBytes(4).toString("hex")}`,
+            id: deterministicBulletId(currentCategory, plainText),
             category: currentCategory,
             date: today,
             text: plainText,
@@ -112,7 +142,7 @@ export function serializeMemoryMarkdown(facts: MemoryFact[], header = MEMORY_HEA
   return sections.join("\n") + "\n";
 }
 
-export class MemoryFileService {
+export class MemoryFileService implements MemoryStore {
   private static readonly MEMORY_LANE = "workspace:memory";
 
   constructor(
@@ -152,30 +182,65 @@ export class MemoryFileService {
     return parseMemoryMarkdown(raw);
   }
 
-    // TODO 1: Implement addFact(input: AddFactInput): Promise<MemoryFact>
   async addFact(input: AddFactInput): Promise<MemoryFact> {
     return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
-      const facts = await this.listFacts();
-      const safeText = String(redactSecrets(input.text)).trim();
+      const existingFacts = await this.listFacts();
+      const safeCategory = sanitizeSingleLine(input.category ?? "general", "general").toLowerCase();
+      const safeText = sanitizeSingleLine(String(redactSecrets(input.text)));
+      const incomingSource: MemorySource = input.source ?? "explicit";
+      const incomingImportance = Math.min(10, Math.max(1, input.importance ?? 5));
+      const today = new Date().toISOString().slice(0, 10);
 
-      const newFact: MemoryFact = {
-        id: `m_${crypto.randomBytes(4).toString("hex")}`,
-        category: (input.category ?? "general").trim().toLowerCase() || "general",
-        date: new Date().toISOString().slice(0, 10),
-        text: safeText,
-        source: input.source ?? "explicit",
-        importance: Math.min(10, Math.max(1, input.importance ?? 5)),
-      };
+      const remaining = input.supersedes
+        ? existingFacts.filter((fact) => fact.id !== input.supersedes)
+        : existingFacts;
 
-      facts.push(newFact);
-      const md = serializeMemoryMarkdown(facts, MEMORY_HEADER);
+      const normalizedIncoming = normalizeFactText(safeText);
+      const duplicateIndex = remaining.findIndex(
+        (fact) =>
+          fact.category === safeCategory &&
+          normalizeFactText(fact.text) === normalizedIncoming
+      );
+
+      let resultFact: MemoryFact;
+      let nextFacts: MemoryFact[];
+
+      if (duplicateIndex >= 0) {
+        const existing = remaining[duplicateIndex]!;
+        const winningSource: MemorySource =
+          SOURCE_PRECEDENCE[incomingSource] >= SOURCE_PRECEDENCE[existing.source]
+            ? incomingSource
+            : existing.source;
+        resultFact = {
+          ...existing,
+          date: today,
+          text: SOURCE_PRECEDENCE[incomingSource] >= SOURCE_PRECEDENCE[existing.source]
+            ? safeText
+            : existing.text,
+          source: winningSource,
+          importance: Math.max(existing.importance, incomingImportance),
+        };
+        nextFacts = remaining.map((fact, idx) =>
+          idx === duplicateIndex ? resultFact : fact
+        );
+      } else {
+        resultFact = {
+          id: `m_${crypto.randomBytes(4).toString("hex")}`,
+          category: safeCategory,
+          date: today,
+          text: safeText,
+          source: incomingSource,
+          importance: incomingImportance,
+        };
+        nextFacts = [...remaining, resultFact];
+      }
+
+      const md = serializeMemoryMarkdown(nextFacts, MEMORY_HEADER);
       await atomicWrite(this.paths.memoryPath, md);
-
-      return newFact;
+      return resultFact;
     });
   }
 
-  // TODO 2: Implement appendPending(inputs: AddFactInput[]): Promise<MemoryFact[]>
   async appendPending(inputs: AddFactInput[]): Promise<MemoryFact[]> {
     return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
       const pending = await this.listPending();
@@ -183,10 +248,11 @@ export class MemoryFileService {
       const added: MemoryFact[] = [];
 
       for (const input of inputs) {
-        const safeText = String(redactSecrets(input.text)).trim();
+        const safeText = sanitizeSingleLine(String(redactSecrets(input.text)));
+        const safeCategory = sanitizeSingleLine(input.category ?? "general", "general").toLowerCase();
         const fact: MemoryFact = {
           id: `m_${crypto.randomBytes(4).toString("hex")}`,
-          category: (input.category ?? "general").trim().toLowerCase() || "general",
+          category: safeCategory,
           date: today,
           text: safeText,
           source: input.source ?? "compaction",
@@ -205,7 +271,6 @@ export class MemoryFileService {
     });
   }
 
-  // TODO 3: Implement forgetFact(id: string): Promise<boolean>
   async forgetFact(id: string): Promise<boolean> {
     return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
       const facts = await this.listFacts();
@@ -221,4 +286,41 @@ export class MemoryFileService {
     });
   }
 
+  async approvePending(id: string): Promise<MemoryFact | null> {
+    return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
+      const pending = await this.listPending();
+      const target = pending.find((fact) => fact.id === id);
+      if (!target) {
+        return null;
+      }
+
+      const remainingPending = pending.filter((fact) => fact.id !== id);
+      const facts = await this.listFacts();
+      const approvedFact: MemoryFact = { ...target, source: "manual" };
+      facts.push(approvedFact);
+
+      await atomicWrite(this.paths.memoryPath, serializeMemoryMarkdown(facts, MEMORY_HEADER));
+      await atomicWrite(
+        this.paths.pendingMemoryPath,
+        serializeMemoryMarkdown(remainingPending, PENDING_HEADER)
+      );
+      return approvedFact;
+    });
+  }
+
+  async rejectPending(id: string): Promise<boolean> {
+    return this.queue.enqueue(MemoryFileService.MEMORY_LANE, async () => {
+      const pending = await this.listPending();
+      const remaining = pending.filter((fact) => fact.id !== id);
+      if (remaining.length === pending.length) {
+        return false;
+      }
+
+      await atomicWrite(
+        this.paths.pendingMemoryPath,
+        serializeMemoryMarkdown(remaining, PENDING_HEADER)
+      );
+      return true;
+    });
+  }
 }
