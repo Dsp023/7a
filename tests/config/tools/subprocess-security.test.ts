@@ -88,7 +88,7 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
 
     try {
       const started = (await runBg.execute({
-        command: `${JSON.stringify(process.execPath)} -e "console.log('key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz'); setInterval(function(){},1000)"`,
+        command: `${JSON.stringify(process.execPath)} -e console.log('key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz');setInterval(Boolean,1000)`,
         cwd: tmpDir,
       })) as { success: boolean; process: { id: string } };
       expect(started.success).toBe(true);
@@ -105,7 +105,7 @@ describe("Subprocess Security (shell.tool & process-manager.tool)", () => {
 
       // Exceeding maxProcesses throws AppError
       expect(() =>
-        manager.start(`${JSON.stringify(process.execPath)} -e "setInterval(function(){},1000)"`, tmpDir)
+        manager.start(`${JSON.stringify(process.execPath)} -e setInterval(Boolean,1000)`, tmpDir)
       ).toThrowError(AppError);
 
       expect(await manager.stop(started.process.id)).toBe(true);
